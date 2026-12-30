@@ -1,0 +1,321 @@
+// SPDX-FileCopyrightText: 2026 Jarosław Pelczar
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+#include <microjit/ir/interpreter.hpp>
+#include <microjit/ir/module.hpp>
+#include <microjit/ir/text.hpp>
+
+#include <reloco/array.hpp>
+#include <reloco/default_allocator.hpp>
+#include <reloco/span.hpp>
+#include <reloco/string_view.hpp>
+
+#include <gtest/gtest.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <fstream>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace microjit::ir;
+using numbers = std::vector<std::uint64_t>;
+
+module parsed(reloco::string_view text){auto m = parse(text, reloco::default_allocator());
+EXPECT_TRUE(m.has_value()) << m.error().line << ": " << m.error().message;
+return std::move(m).value();
+} // namespace
+
+std::uint64_t address(const void *p) {
+  RELOCO_UNSAFE("only the number is used, and the memory outlives the run") {
+    return reinterpret_cast<std::uintptr_t>(p);
+  }
+}
+
+void no_externals(symbol, reloco::span<const std::uint64_t>, reloco::span<std::uint64_t>) noexcept {
+  ADD_FAILURE() << "there is no external";
+}
+
+/// Runs the function `f` of @p text. The results, or {} if it does not return.
+numbers run(reloco::string_view text, const numbers &arguments, outcome expected = outcome::returned) {
+  const module m = parsed(text);
+  const symbol f = m.find("f").value();
+  numbers results(m.symbols()[f.index].shape.result_count);
+  interpreter machine(m, no_externals, reloco::default_allocator());
+  const auto end = machine.try_call(f, arguments, results, 100000);
+  EXPECT_TRUE(end.has_value());
+  EXPECT_EQ(end.value(), expected);
+  return end.value() == outcome::returned ? results : numbers{};
+}
+
+class IrInterpreter : public ::testing::Test {};
+
+TEST_F(IrInterpreter, SumInALoop) {
+  EXPECT_EQ(run(R"(profile kernel.1
+func @f(%n: i32) -> i64 {
+^entry:
+  br ^loop(0, %n)
+^loop(%sum: i64, %i: i32):
+  %wide = zext.i64 %i
+  %next = add.i64 %sum, %wide
+  %less = sub.i32 %i, 1
+  %more = icmp.ne.i32 %less, 0
+  br_if %more, ^loop(%next, %less), ^done
+^done:
+  ret %next
+})",
+                {100}),
+            numbers{5050});
+}
+
+// The arguments of a block are all read before the first is set.
+TEST_F(IrInterpreter, ArgumentsMoveAtOnce) {
+  EXPECT_EQ(run(R"(profile kernel.1
+func @f(%n: i32) -> (i32, i32) {
+^entry:
+  br ^loop(1, 2, %n)
+^loop(%a: i32, %b: i32, %i: i32):
+  %less = sub.i32 %i, 1
+  %more = icmp.sgt.i32 %less, 0
+  br_if %more, ^loop(%b, %a, %less), ^done
+^done:
+  ret %a, %b
+})",
+                {4}),
+            (numbers{2, 1}));
+}
+
+TEST_F(IrInterpreter, CallsAndTailCalls) {
+  const std::string text = R"(profile kernel.1
+func @f(%n: i32) -> i32 {
+^e:
+  %a = call @factorial(%n, 1)
+  %b = call @factorial(3, %a)
+  ret %b
+}
+func @factorial(%n: i32, %product: i32) -> i32 {
+^e:
+  %last = icmp.ule.i32 %n, 1
+  br_if %last, ^done, ^again
+^again:
+  %p = mul.i32 %product, %n
+  %m = sub.i32 %n, 1
+  tail_call @factorial(%m, %p)
+^done:
+  ret %product
+})";
+  EXPECT_EQ(run(text, {5}), numbers{720});
+}
+
+TEST_F(IrInterpreter, EndsWithoutReturning) {
+  run("profile kernel.1 func @f() { ^e: trap }", {}, outcome::trapped);
+  run("profile kernel.1 func @f() { ^e: br ^l ^l: br ^l }", {}, outcome::out_of_steps);
+  // Endless recursion ends with the steps, and does not use the stack of the host.
+  run("profile kernel.1 func @f() { ^e: call @f() ret }", {}, outcome::out_of_steps);
+}
+
+TEST_F(IrInterpreter, OperationsWithFlags) {
+  EXPECT_EQ(run(R"(profile kernel.1
+func @f(%a: i32, %b: i32) -> (i32, i1, i32, i1, i32, i1, i32) {
+^e:
+  %s, %carry = add_carry.i32 %a, %b, 1
+  %d, %borrow = sub_borrow.i32 %a, %b, 0
+  %o, %over = sadd_overflow.i32 %a, %b
+  %q = select.i32 %carry, %a, %b
+  ret %s, %carry, %d, %borrow, %o, %over, %q
+})",
+                {0xFFFFFFFFU, 0x80000000U}),
+            (numbers{0x80000000U, 1, 0x7FFFFFFFU, 0, 0x7FFFFFFFU, 1, 0xFFFFFFFFU}));
+}
+
+TEST_F(IrInterpreter, MemoryInBothByteOrders) {
+  std::vector<std::uint8_t> memory{1, 2, 3, 4, 5, 6, 7, 8, 9};
+  EXPECT_EQ(run(R"(profile kernel.1
+region @m
+func @f(%p: ptr) -> (i32, i32, i16, i64, i32) {
+^e:
+  %l = load.i32 @m, %p + 1, le
+  %b = load.i32 @m, %p + 1, be, volatile
+  %q = ptradd %p, i32 8
+  %h = load.i16 @m, %q + -2, be
+  %w = load.i64 @m, %p, le, volatile
+  store.i32 @m, 0xa1b2c3d4, %p, be
+  %back = ptradd_s %q, i32 -8
+  %s = load.i32 @m, %back, le
+  ret %l, %b, %h, %w, %s
+})",
+                {address(memory.data())}),
+            (numbers{0x05040302U, 0x02030405U, 0x0708U, 0x0807060504030201U, 0xD4C3B2A1U}));
+}
+
+TEST_F(IrInterpreter, SlowPaths) {
+  const std::string text = R"(profile kernel.1
+region @m
+func @f(%p: ptr, %fast: i1) -> (i32, i32) {
+^e:
+  %v = load.i32 @m, %p, when %fast, else ^slow(5)
+  %w = detour.i32 %fast, %v, ^slow(%v)
+  store.i32 @m, %w, %p, when %fast, else ^nothing
+  ret %v, %w
+slow ^slow(%n: i32) -> i32:
+  %d = mul.i32 %n, 2
+  resume %d
+slow ^nothing:
+  resume
+})";
+  std::vector<std::uint32_t> memory{7};
+  EXPECT_EQ(run(text, {address(memory.data()), 1}), (numbers{7, 7}));
+  EXPECT_EQ(run(text, {0, 0}), (numbers{10, 20})); // an access that is not made does no harm
+}
+
+TEST_F(IrInterpreter, RefusesOtherNumbersOfArguments) {
+  const module m = parsed("profile kernel.1 external @x() func @f(%a: i32) { ^e: ret }");
+  interpreter machine(m, no_externals, reloco::default_allocator());
+  EXPECT_FALSE(machine.try_call(m.find("f").value(), {}, {}, 10).has_value());
+  EXPECT_FALSE(machine.try_call(m.find("x").value(), {}, {}, 10).has_value());
+  EXPECT_FALSE(machine.try_call(symbol{99}, {}, {}, 10).has_value());
+}
+
+/// The examples of the design document.
+std::string example(std::size_t index) {
+  std::ifstream file(MICROJIT_TEST_DOCUMENT);
+  std::string found;
+  std::string before;
+  bool inside = false;
+  for (std::string line; std::getline(file, line); before = line) {
+    if (!inside && before == "```" && line.rfind("profile ", 0) == 0U) {
+      inside = index == 0U;
+      --index;
+    } else if (line == "```") {
+      inside = false;
+    }
+    found += inside ? line + "\n" : "";
+  }
+  return found;
+}
+
+// lw a0, 4(a1); addi a0, a0, 1; sw a0, 4(a1); bne a0, a2, back: against the same loop in C++.
+TEST_F(IrInterpreter, RecompiledLoopOfTheDocument) {
+  const std::string text = example(0);
+  const module m = parsed(text);
+  const symbol f = m.find("rv32_10000040").value();
+  interpreter machine(m, no_externals, reloco::default_allocator());
+  std::mt19937 generator(4);
+  auto random = [&generator] { return static_cast<std::uint32_t>(generator()); };
+  std::vector<int> reasons(3);
+  for (int round = 0; round < 3000 && !HasFailure(); ++round) {
+    std::vector<std::uint32_t> context(69);
+    std::vector<std::uint32_t> memory(0x4000);
+    std::vector<std::uint8_t> map(0x100);
+    const std::uint32_t index = random() % 0x4000U;
+    std::uint32_t a1 = 0x10000000U + 4U * index - 4U;
+    a1 += random() % 8U == 0U ? random() % 4U : 0U;
+    a1 += random() % 8U == 0U ? 0x40000U : 0U;
+    memory.at(index) = random() % 100U;
+    map.at(index * 4U >> 8U) = random() % 8U == 0U ? 1U : 0U;
+    context.at(10) = random();
+    context.at(11) = a1;
+    context.at(12) = memory.at(index) + 1U + random() % 20U;
+    context.at(68) = 1U + random() % 60U;
+
+    // The model: one instruction at a time.
+    std::uint32_t a0 = context.at(10);
+    std::uint32_t word = memory.at(index);
+    std::uint32_t left = context.at(68);
+    std::uint32_t pc = 0x10000040U;
+    std::uint32_t why = 0;
+    const std::uint32_t offset = a1 + 4U - 0x10000000U;
+    const bool good = offset <= 0xFFFCU && offset % 4U == 0U;
+    for (;;) {
+      if (!good) {
+        why = 1;
+        break;
+      }
+      a0 = word + 1U;
+      word = a0;
+      if (map.at(offset >> 8U) != 0U) {
+        left -= 3U;
+        pc = 0x1000004CU;
+        why = 2;
+        break;
+      }
+      left -= 4U;
+      if (a0 == context.at(12)) {
+        pc = 0x10000050U;
+        break;
+      }
+      if (static_cast<std::int32_t>(left) <= 0) {
+        break;
+      }
+    }
+
+    const numbers arguments{address(context.data()), address(memory.data()), address(map.data())};
+    numbers results(2);
+    const auto end = machine.try_call(f, arguments, results, 100000);
+    ASSERT_TRUE(end.has_value());
+    EXPECT_EQ(end.value(), outcome::returned);
+    EXPECT_EQ(results, (numbers{pc, why}));
+    EXPECT_EQ(context.at(10), a0);
+    EXPECT_EQ(context.at(68), left);
+    EXPECT_EQ(memory.at(index), word);
+    ++reasons.at(why);
+  }
+  for (const int count : reasons) {
+    EXPECT_GT(count, 100);
+  }
+}
+
+// lw a0, 0(a1); addi a0, a0, 1; sw a0, 0(a1), where a1 may point to a device: the engine does the access.
+TEST_F(IrInterpreter, DeviceOfTheDocument) {
+  const std::string text = example(1);
+  const module m = parsed(text);
+  const symbol f = m.find("rv32_device").value();
+  const symbol read = m.find("engine_read").value();
+  for (const bool device : {false, true}) {
+    for (std::uint64_t stop_at = 0; stop_at < 3U; ++stop_at) { // never, at the read, at the write
+      std::vector<std::uint32_t> context(70);
+      std::vector<std::uint32_t> memory{41};
+      context.at(11) = device ? 0x40000000U : 0x10000000U;
+      numbers seen;
+      auto engine = [&](symbol callee, reloco::span<const std::uint64_t> arguments,
+                        reloco::span<std::uint64_t> results) noexcept {
+        seen.push_back(arguments[1]);
+        seen.push_back(arguments[2]);
+        if (callee == read) {
+          results[0] = 99;
+          results[1] = stop_at == 1U ? 1U : 0U;
+        } else {
+          results[0] = stop_at == 2U ? 1U : 0U;
+        }
+      };
+      const numbers arguments{address(context.data()), address(memory.data())};
+      numbers results(2);
+      {
+        interpreter machine(m, engine, reloco::default_allocator());
+        const auto end = machine.try_call(f, arguments, results, 1000);
+        ASSERT_TRUE(end.has_value());
+        EXPECT_EQ(end.value(), outcome::returned);
+      }
+      if (!device) {
+        EXPECT_EQ(seen, numbers{});
+        EXPECT_EQ(memory.at(0), 42U);
+        EXPECT_EQ(context.at(10), 42U);
+        EXPECT_EQ(results, (numbers{0x1000004CU, 0}));
+      } else if (stop_at == 1U) {
+        EXPECT_EQ(seen, (numbers{0x40000000U, 4}));
+        EXPECT_EQ(results, (numbers{0x10000040U, 3}));
+        EXPECT_EQ(context.at(10), 0U);
+      } else {
+        EXPECT_EQ(seen, (numbers{0x40000000U, 4, 0x40000000U, 100}));
+        EXPECT_EQ(context.at(10), 100U);
+        EXPECT_EQ(results, stop_at == 0U ? (numbers{0x1000004CU, 0}) : (numbers{0x10000048U, 3}));
+      }
+    }
+  }
+}
+
+} // namespace

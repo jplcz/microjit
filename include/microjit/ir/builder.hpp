@@ -154,6 +154,15 @@ public:
   /** @brief The first problem while building or, if there was none, the first one that `verify` finds. */
   [[nodiscard]] MICROJIT_API reloco::expected<void, problem> finish() noexcept;
 
+  /** @brief Nothing has gone wrong yet. */
+  [[nodiscard]] bool ok() const noexcept { return !failed_; }
+  /** @brief What went wrong first, if anything did. */
+  [[nodiscard]] problem first_problem() const noexcept { return problem_; }
+  /** @brief The block that is appended to. */
+  [[nodiscard]] block current() const noexcept { return block{current_}; }
+  [[nodiscard]] const module &owner() const noexcept RELOCO_LIFETIMEBOUND { return m_; }
+  /** @brief The function being built. */
+  [[nodiscard]] const function &built() const noexcept RELOCO_LIFETIMEBOUND { return body(); }
   /** @brief The type of @p v; `i32` if it is invalid. */
   [[nodiscard]] MICROJIT_API type type_of(value v) const noexcept;
 

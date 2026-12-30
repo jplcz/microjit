@@ -22,11 +22,15 @@ foreach(variant header_only shared)
         test_arch.cpp
         test_ir_builder.cpp
         test_ir_eval.cpp
+        test_ir_interpreter.cpp
         test_ir_profile.cpp
+        test_ir_text.cpp
         test_os_backend.cpp
     )
     set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
     target_link_libraries(${target} PRIVATE jplcz_microjit_warnings GTest::gtest_main)
+    target_compile_definitions(${target} PRIVATE
+        "MICROJIT_TEST_DOCUMENT=\"${PROJECT_SOURCE_DIR}/docs/ir-design.md\"")
     gtest_discover_tests(${target} TEST_PREFIX "${variant}." DISCOVERY_TIMEOUT 120)
 endforeach()
 target_link_libraries(jplcz_microjit_header_only_tests PRIVATE jplcz_microjit::microjit)

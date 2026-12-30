@@ -333,24 +333,30 @@ MICROJIT_API const char *RELOCO_STATIC_STR check_instruction(const module &m, co
 namespace detail {
 
 /** @brief Immediate dominators of the normal blocks (Cooper, Harvey and Kennedy). Others are only left through. */
-class dominators {
+class RELOCO_OWNER dominators {
 public:
   static constexpr std::uint32_t none = handle<void>::none;
 
   explicit dominators(reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept
-      : order_(alloc), number_(alloc), parent_(alloc), last_in_(alloc), edges_(alloc), stack_(alloc) {}
+      : layout_(alloc), number_(alloc), parent_(alloc), first_(alloc), size_(alloc), last_in_(alloc), edges_(alloc),
+        stack_(alloc) {}
 
   [[nodiscard]] reloco::result<void> try_compute(const function &f) noexcept {
     const std::size_t count = f.blocks().size();
     RELOCO_RETURN_IF_ERROR(number_.try_resize(count, none));
     RELOCO_RETURN_IF_ERROR(parent_.try_resize(count, none));
     RELOCO_RETURN_IF_ERROR(last_in_.try_resize(count, none));
-    RELOCO_RETURN_IF_ERROR(try_number(f));
+    for (std::uint32_t root = 0; root < count; ++root) {
+      if (f.blocks()[root].kind == block_kind::normal && number_[root] == none) {
+        RELOCO_RETURN_IF_ERROR(try_number(f, root));
+      }
+    }
+    number_[0] = none - 2U; // the entry is above all others, also above the trees of dead blocks
     parent_[0] = 0;
     for (bool changed = true; changed;) {
       changed = false;
-      for (std::size_t i = order_.size() - 1U; i-- > 0U;) { // reverse postorder, without the entry, which is last
-        const std::uint32_t b = order_[i];
+      for (std::size_t i = 1; i < layout_.size(); ++i) {
+        const std::uint32_t b = layout_[i];
         std::uint32_t best = none;
         for (std::uint32_t e = last_in_[b]; e != none; e = edges_[e].next) {
           const std::uint32_t from = edges_[e].from;
@@ -364,17 +370,19 @@ public:
         }
       }
     }
-    return {};
+    return try_number_tree(count);
   }
 
-  [[nodiscard]] bool reachable(std::uint32_t b) const noexcept { return number_[b] != none; }
+  /**
+   * @brief The normal blocks in the order to print them: the entry first, and each after its dominators.
+   *
+   * Dead blocks, to which nothing leads from the entry, follow. They are treated as if the entry led to them.
+   */
+  [[nodiscard]] reloco::span<const std::uint32_t> layout() const noexcept RELOCO_LIFETIMEBOUND { return layout_; }
 
-  /** @brief Every way to the reachable block @p b leads through @p a. */
+  /** @brief Every way to @p b leads through @p a. Both are normal blocks. */
   [[nodiscard]] bool dominates(std::uint32_t a, std::uint32_t b) const noexcept {
-    while (b != a && b != 0U) {
-      b = parent_[b];
-    }
-    return b == a;
+    return first_[b] >= first_[a] && first_[b] - first_[a] < size_[a];
   }
 
 private:
@@ -413,34 +421,77 @@ private:
     return found;
   }
 
-  /** @brief Postorder of the blocks that can be reached, and the edges between them. */
-  [[nodiscard]] reloco::result<void> try_number(const function &f) noexcept {
+  [[nodiscard]] reloco::result<void> try_add_edge(std::uint32_t from, std::uint32_t to) noexcept {
+    RELOCO_RETURN_IF_ERROR(edges_.try_push_back(edge{from, last_in_[to]}));
+    last_in_[to] = static_cast<std::uint32_t>(edges_.size() - 1U);
+    return {};
+  }
+
+  /** @brief Adds what @p root leads to and is not in the layout yet, in reverse postorder. */
+  [[nodiscard]] reloco::result<void> try_number(const function &f, std::uint32_t root) noexcept {
     constexpr std::uint32_t seen = none - 1U;
-    number_[0] = seen;
-    RELOCO_RETURN_IF_ERROR(stack_.try_push_back(frame{}));
+    const std::size_t begin = layout_.size();
+    if (root == 0U) {
+      living_ = none;
+    } else {
+      living_ = living_ == none ? static_cast<std::uint32_t>(begin) : living_;
+      RELOCO_RETURN_IF_ERROR(try_add_edge(0, root));
+    }
+    number_[root] = seen;
+    RELOCO_RETURN_IF_ERROR(stack_.try_push_back(frame{root, 0}));
     while (!stack_.empty()) {
-      frame &top = stack_[stack_.size() - 1U];
-      const std::uint32_t from = top.at;
-      const std::uint32_t to = successor(f, from, top.next++);
+      const std::uint32_t from = stack_[stack_.size() - 1U].at;
+      const std::uint32_t which = stack_[stack_.size() - 1U].next++;
+      const std::uint32_t to = successor(f, from, which);
       if (to == none) {
-        number_[from] = static_cast<std::uint32_t>(order_.size());
-        RELOCO_RETURN_IF_ERROR(order_.try_push_back(from));
+        number_[from] = static_cast<std::uint32_t>(layout_.size());
+        RELOCO_RETURN_IF_ERROR(layout_.try_push_back(from));
         RELOCO_RETURN_IF_ERROR(stack_.try_pop_back());
         continue;
       }
-      RELOCO_RETURN_IF_ERROR(edges_.try_push_back(edge{from, last_in_[to]}));
-      last_in_[to] = static_cast<std::uint32_t>(edges_.size() - 1U);
+      if (root != 0U && number_[to] < living_) {
+        continue; // a dead block does not change what holds in living ones
+      }
+      RELOCO_RETURN_IF_ERROR(try_add_edge(from, to));
       if (number_[to] == none) {
         number_[to] = seen;
         RELOCO_RETURN_IF_ERROR(stack_.try_push_back(frame{to, 0}));
       }
     }
+    const std::size_t added = layout_.size() - begin;
+    for (std::size_t k = 0; k < added / 2U; ++k) {
+      const std::uint32_t kept = layout_[begin + k];
+      layout_[begin + k] = layout_[layout_.size() - 1U - k];
+      layout_[layout_.size() - 1U - k] = kept;
+    }
     return {};
   }
 
-  reloco::vector<std::uint32_t> order_;
+  /** @brief Gives each block an interval that contains those of the blocks it dominates. */
+  [[nodiscard]] reloco::result<void> try_number_tree(std::size_t count) noexcept {
+    RELOCO_RETURN_IF_ERROR(first_.try_resize(count, 0U));
+    RELOCO_RETURN_IF_ERROR(size_.try_resize(count, 1U));
+    for (std::size_t i = layout_.size(); i-- > 1U;) {
+      size_[parent_[layout_[i]]] += size_[layout_[i]];
+    }
+    // Where the next child of a block starts; `last_in_` is not needed any more.
+    last_in_[0] = 1;
+    for (std::size_t i = 1; i < layout_.size(); ++i) {
+      const std::uint32_t b = layout_[i];
+      const std::uint32_t above = parent_[b];
+      first_[b] = last_in_[above];
+      last_in_[above] += size_[b];
+      last_in_[b] = first_[b] + 1U;
+    }
+    return {};
+  }
+
+  std::uint32_t living_ = none; ///< Blocks with a lower number can be reached.
+  reloco::vector<std::uint32_t> layout_;
   reloco::vector<std::uint32_t> number_;
   reloco::vector<std::uint32_t> parent_;
+  reloco::vector<std::uint32_t> first_;
+  reloco::vector<std::uint32_t> size_;
   reloco::vector<std::uint32_t> last_in_;
   reloco::vector<edge> edges_;
   reloco::vector<frame> stack_;
@@ -468,10 +519,7 @@ private:
   if (f.blocks()[home].kind != block_kind::normal) {
     return "a value of an exit or slow block is used outside of it";
   }
-  // What cannot be reached never runs.
-  return !tree.reachable(b) || (tree.reachable(home) && tree.dominates(home, b))
-             ? nullptr
-             : "a value is used where it may not have been defined";
+  return tree.dominates(home, b) ? nullptr : "a value is used where it may not have been defined";
 }
 
 } // namespace detail

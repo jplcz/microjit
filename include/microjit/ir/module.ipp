@@ -6,6 +6,21 @@
  * @brief Out-of-line bodies for `module.hpp`, which includes this inside `namespace microjit::ir`.
  */
 
+namespace detail {
+
+/** @brief The text format can write @p name after an `@`. */
+[[nodiscard]] constexpr bool is_name(reloco::string_view name) noexcept {
+  for (const char c : name) {
+    const bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    if (!letter && !(c >= '0' && c <= '9') && c != '_' && c != '.' && c != '$') {
+      return false;
+    }
+  }
+  return !name.empty() && name.size() <= 4096U;
+}
+
+} // namespace detail
+
 MICROJIT_API reloco::optional<symbol> module::find(reloco::string_view wanted) const noexcept {
   for (std::size_t i = 0; i < symbols_.size(); ++i) {
     if (name(symbols_[i]) == wanted) {
@@ -16,7 +31,7 @@ MICROJIT_API reloco::optional<symbol> module::find(reloco::string_view wanted) c
 }
 
 MICROJIT_API reloco::result<region> module::try_add_region(reloco::string_view name, bool read_only) noexcept {
-  if (name.empty() || regions_.size() >= 64U) {
+  if (!detail::is_name(name) || regions_.size() >= 64U) {
     return reloco::unexpected(reloco::error::invalid_argument);
   }
   for (const region_info &r : regions_) {
@@ -51,7 +66,7 @@ MICROJIT_API reloco::result<signature> module::try_add_signature(reloco::span<co
 }
 
 MICROJIT_API reloco::result<symbol> module::try_add_symbol(reloco::string_view name, symbol_info info) noexcept {
-  if (name.empty() || name.size() > 4096U || symbols_.size() >= most_.symbols) {
+  if (!detail::is_name(name) || symbols_.size() >= most_.symbols) {
     return reloco::unexpected(reloco::error::invalid_argument);
   }
   if (find(name).has_value()) {

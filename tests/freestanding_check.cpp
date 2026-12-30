@@ -22,6 +22,10 @@ PORT void *memcpy(void *to, const void *, std::size_t) noexcept { return to; }
 PORT void *memmove(void *to, const void *, std::size_t) noexcept { return to; }
 PORT void *memset(void *to, int, std::size_t) noexcept { return to; }
 PORT int memcmp(const void *, const void *, std::size_t) noexcept { return 0; }
+// Only the text format needs `memchr`, for the lexer. C libraries declare it for C++ in different ways, so this has a
+// name of its own, and only the symbol is `memchr`.
+const void *microjit_test_memchr(const void *, int, std::size_t) noexcept __asm__("memchr");
+PORT const void *microjit_test_memchr(const void *, int, std::size_t) noexcept { return nullptr; }
 PORT std::size_t strlen(const char *) noexcept { return 0; }
 
 #if defined(__arm__)

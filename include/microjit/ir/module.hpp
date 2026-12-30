@@ -171,8 +171,8 @@ struct region_info {
 /** @brief What a module may grow to, so that untrusted input cannot use up the memory. */
 struct limits {
   std::uint32_t instructions = 1U << 20U; ///< Per function; also bounds its values and constants, eightfold.
-  std::uint32_t blocks = 1U << 16U;       ///< Per function.
-  std::uint32_t symbols = 1U << 16U;
+  std::uint32_t blocks = 1U << 14U;       ///< Per function.
+  std::uint32_t symbols = 1U << 12U;
 };
 
 /** @brief The body of one function. Block 0 is the entry; its parameters are the function's. */
@@ -224,10 +224,11 @@ public:
                                                          const profile &p, group_set extra = {},
                                                          limits most = {}) noexcept {
     const group_set enabled = RELOCO_TRY(try_enable(p, extra));
-    return module(alloc, enabled, most);
+    return module(alloc, p, enabled, most);
   }
 
-  /** @brief Adds a region, of which there can be 64. Names of regions are unique, and so are names of symbols. */
+  /** @brief Adds a region, of which there can be 64. Names are unique among regions and among symbols, and
+   * consist of letters, digits, `_`, `.` and `$`. */
   [[nodiscard]] MICROJIT_API reloco::result<region> try_add_region(reloco::string_view name,
                                                                    bool read_only = false) noexcept;
   /** @brief Declares a host function. */
@@ -241,6 +242,8 @@ public:
                                                                      reloco::span<const type> results,
                                                                      symbol_kind kind = symbol_kind::internal) noexcept;
 
+  [[nodiscard]] const profile &written_for() const noexcept RELOCO_LIFETIMEBOUND { return profile_; }
+  [[nodiscard]] reloco::allocator_ref allocator() const noexcept { return alloc_; }
   [[nodiscard]] group_set groups() const noexcept { return groups_; }
   [[nodiscard]] reloco::span<const region_info> regions() const noexcept RELOCO_LIFETIMEBOUND { return regions_; }
   [[nodiscard]] reloco::span<const symbol_info> symbols() const noexcept RELOCO_LIFETIMEBOUND { return symbols_; }
@@ -263,9 +266,10 @@ public:
 private:
   friend class builder;
 
-  explicit module(reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, group_set groups, limits most) noexcept
-      : alloc_(alloc), groups_(groups), most_(most), names_(alloc), types_(alloc), regions_(alloc), symbols_(alloc),
-        functions_(alloc) {}
+  explicit module(reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, const profile &p, group_set groups,
+                  limits most) noexcept
+      : alloc_(alloc), profile_(p), groups_(groups), most_(most), names_(alloc), types_(alloc), regions_(alloc),
+        symbols_(alloc), functions_(alloc) {}
 
   [[nodiscard]] MICROJIT_API reloco::result<signature> try_add_signature(reloco::span<const type> parameters,
                                                                          reloco::span<const type> results) noexcept;
@@ -274,6 +278,7 @@ private:
                                                                  signature shape) noexcept;
 
   reloco::allocator_ref alloc_;
+  profile profile_;
   group_set groups_;
   limits most_;
   reloco::vector<char> names_;

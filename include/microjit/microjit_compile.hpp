@@ -18,8 +18,10 @@
 #include <microjit/detail/compat.hpp>
 #include <microjit/ir/builder.hpp>
 #include <microjit/ir/eval.hpp>
+#include <microjit/ir/interpreter.hpp>
 #include <microjit/ir/module.hpp>
 #include <microjit/ir/profile.hpp>
+#include <microjit/ir/text.hpp>
 #include <microjit/ir/type.hpp>
 #include <microjit/ir/verifier.hpp>
 #include <microjit/os/backend.hpp>

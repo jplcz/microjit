@@ -7,10 +7,11 @@ SPDX-License-Identifier: BSD-2-Clause
 # The microjit IR
 
 **Status: being implemented.** In `microjit/ir/` there are types, profiles, the integer operations on numbers
-(`eval.hpp`), and the module with its builder and verifier (`module.hpp`, `builder.hpp`, `verifier.hpp`). Still missing
-in these are floating point, atomics, `switch`, `call_indirect`, `ptrtoint` and `inttoptr`, `stack_slot`, link slots and
-builder variables. The rest is a proposal. [Section 14](#14-decisions) lists what is
-decided and what is still open.
+(`eval.hpp`), the module with its builder and verifier (`module.hpp`, `builder.hpp`, `verifier.hpp`), the text format
+(`text.hpp`), and the reference interpreter (`interpreter.hpp`). Still missing in these are floating point, atomics,
+`switch`, `call_indirect`, `ptrtoint` and
+`inttoptr`, `stack_slot`, link slots and builder variables. The rest is a proposal. [Section 14](#14-decisions) lists
+what is decided and what is still open.
 
 This document defines the *input* of microjit: the intermediate representation (IR) that a program hands over to get
 machine code back. It covers what the IR can say, what each operation means, how a frontend builds it, and how it is
@@ -668,7 +669,7 @@ instr     = [ "%" name { "," "%" name } "=" ] opcode { "." suffix } [ operand { 
 case      = integer ":" target
 target    = "^" name [ "(" operands ")" ]
 operands  = operand { "," operand }
-operand   = "%" name [ "+" integer ] | constant | "sym" "@" name | "@" name [ "(" operands ")" ] | target
+operand   = "%" name [ "+" integer ] | [ type ] integer | "sym" "@" name | "@" name [ "(" operands ")" ] | target
           | "#" integer [ "(" operands ")" ] | attribute
           | "when" operand | "else" operand | "on_fault" operand
 comment   = ";" to the end of the line
@@ -676,12 +677,14 @@ comment   = ";" to the end of the line
 
 - Integers are decimal or hexadecimal, and may be negative. Float constants are written as their bits
   (`0x3f800000`), so that no text has two readings and the parser needs no floating point. A constant takes its type
-  from its position.
+  from its position. Where that does not tell (the operand of `zext`, `sext` and `trunc`, the index of `ptradd`), the
+  type is written in front: `zext.i64 i8 255`.
 - Blocks, functions and externals may be used before they are defined. A value must be defined earlier in the text, so
   that one pass is enough. The printer orders blocks accordingly.
-- Names belong to the text. The IR in memory has numbers, and keeps names only if asked to; without them the printer
-  writes `%12` and `^3`.
-- **Printing and parsing again gives the same module.** The tests check this for every function they generate.
+- Names consist of letters, digits, `_`, `.` and `$`. Those of values and blocks belong to the text: the IR in memory
+  has numbers, and the printer writes `%12` and `^3`.
+- **Printing and parsing again gives the same module**, and printing that gives the same text. The tests check this with
+  the examples of this document and with thousands of randomly changed texts.
 
 The printer writes to any `microfmt::sink`, so it works in a kernel log. The parser is built on microfmt's
 `token_stream`.
@@ -691,15 +694,18 @@ The printer writes to any `microfmt::sink`, so it works in a kernel log. The par
 **The verifier** checks a function before it is compiled: types and operand counts, one terminator per block,
 definitions that dominate their uses, branch arguments that match, the rules for exit and slow blocks, and the profile.
 It reports the first problem as the instruction's number and a message, as `reloco::bpf_verifier` does. It allocates
-only from the caller's allocator and does not recurse, so deep control flow cannot overflow a kernel stack. IR that
-verifies never makes the compiler assert or loop, whatever produced it. It says nothing about whether memory accesses
-are right (principle 3).
+only from the caller's allocator and does not recurse, so deep control flow cannot overflow a kernel stack. A block
+that nothing leads to is allowed. It is checked as if the entry led to it. IR that verifies never makes the compiler
+assert or loop, whatever produced it. It says nothing about whether memory accesses are right (principle 3).
 
 **The reference interpreter** runs verified IR directly on `ir::eval`. It has three uses:
 
 - it is the oracle for tests: random functions run on it and on each backend and must agree, except for NaN bits;
 - it runs where memory cannot be made executable, so a frontend needs no separate fallback;
 - it lets a frontend be debugged without a code generator in the picture.
+
+It is `ir::interpreter` (`interpreter.hpp`). Externals are calls of a function that the host gives it. Calls do not
+recurse on the host's stack, and a limit on the number of instructions ends programs that do not end by themselves.
 
 ## 13. In memory
 

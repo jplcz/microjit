@@ -17,7 +17,8 @@ programs. It allocates only from an allocator you give it, throws nothing, and r
 a backend that you can write yourself.
 
 > **Status: design.** There is no code generator yet. What exists is the build, the OS backend contract, the design
-> of the IR, and its first parts: types, profiles, integer operations, and the module with its builder and verifier.
+> of the IR, and its first parts: types, profiles, integer operations, the module with its builder
+> and verifier, the text format, and an interpreter.
 
 | Document | Covers |
 |---|---|
@@ -92,9 +93,9 @@ Other presets are `clang`, `cross-aarch64`, `cross-arm`, `cross-riscv64` and `cr
 - The code follows reloco's
   [safety coding standards](https://github.com/jplcz/reloco/blob/master/CODING_STANDARDS.md).
 - The build compiles each header alone as C++17, 20 and 23, runs the tests both header-only and against the shared
-  library, and links everything without a C library. That last check allows only `memcpy`, `memmove`, `memset`, `memcmp`
-  and `strlen`, which a kernel has to provide, besides what reloco asks of a port and the 32-bit division helpers of
-  the Arm ABI.
+  library, and links everything without a C library. That last check allows only `memcpy`, `memmove`, `memset`,
+  `memcmp`, `memchr` (for the text format) and `strlen`, which a kernel has to provide, besides what reloco asks of a
+  port and the 32-bit division helpers of the Arm ABI.
 
 ## License
 
