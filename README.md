@@ -73,8 +73,8 @@ Generated code needs executable memory, and how to get it differs between system
 
 Memory that is mapped twice, memory whose protection changes, and a microcontroller without an MMU all fit.
 `microjit/os/backend_archetype.hpp` is a template to copy, and `tests/test_os_backend.cpp` contains the smallest
-port. `static_assert(microjit::os::is_os_backend_v<my_tag>)` tells whether a port is complete. No backend is bundled
-yet.
+port. `static_assert(microjit::os::is_os_backend_v<my_tag>)` tells whether a port is complete. `microjit/os/linux.hpp`
+is the backend for Linux programs.
 
 ## Development
 

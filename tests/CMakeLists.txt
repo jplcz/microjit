@@ -28,6 +28,12 @@ foreach(variant header_only shared)
         test_os_backend.cpp
     )
     set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_sources(${target} PRIVATE test_os_linux.cpp)
+        if(CMAKE_CROSSCOMPILING_EMULATOR)
+            target_compile_definitions(${target} PRIVATE MICROJIT_TEST_EMULATED=1)
+        endif()
+    endif()
     target_link_libraries(${target} PRIVATE jplcz_microjit_warnings GTest::gtest_main)
     target_compile_definitions(${target} PRIVATE
         "MICROJIT_TEST_DOCUMENT=\"${PROJECT_SOURCE_DIR}/docs/ir-design.md\"")

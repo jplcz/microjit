@@ -27,10 +27,9 @@ Two kinds of programs produce this IR:
   register file in memory, guest memory that needs checks, and a guest program that may do anything, including
   overwriting its own code.
 
-The first recompiler to serve is microGPU's fast mode, whose `jit::engine` turns RV32 basic blocks directly into x86-64
-bytes. What it does today sets the minimum:
+A recompiler that turns basic blocks of RV32 code into x86-64 code sets the minimum:
 
-| `jit::engine` needs | In this IR |
+| Such a recompiler needs | In this IR |
 |---|---|
 | Leave a block *before* an instruction it cannot do, with guest state exact | `guard` and exit blocks (section 6) |
 | Bounds and alignment checks on guest memory | ordinary comparisons and `guard` |
@@ -229,8 +228,8 @@ shows that the case cannot occur.
 - `fcmp` has ordered and unordered conditions, as in LLVM (`oeq`, `olt`, `une`, ...).
 - **The bits of a NaN result are the one thing that may differ between targets.** `fcanon` replaces any NaN with the
   canonical one, for guests that define it (RISC-V does).
-- Exception flags and other rounding modes cannot be expressed. A guest that needs them calls a helper, as microGPU does
-  with its `float_unit`. Exactness is then the helper's, on every host.
+- Exception flags and other rounding modes cannot be expressed. A guest that needs them calls a helper.
+  Exactness is then the helper's, on every host.
 
 ## 6. Control flow
 
@@ -738,7 +737,7 @@ OS backend contract (`microjit/os/backend.hpp`): executable memory, making it wr
 instruction caches.
 
 The proposed order: the IR with its builder, verifier, printer, parser and reference interpreter; the x86-64 generator
-and a Linux backend; microGPU's engine moved over and compared with the present one; then Thumb-2 for
+and a Linux backend; then Thumb-2 for
 Cortex-M, with a backend for memory without an MMU; then AArch64, RISC-V and the other 32-bit targets.
 
 ## 14. Decisions
@@ -747,15 +746,15 @@ Decided:
 
 1. **Block parameters rather than phi.**
 2. **RISC-V results for division.** AArch64 returns 0 for division by zero, and x86 traps; one rule had to be chosen,
-   and microGPU's is this one.
+   and this one leaves nothing undefined.
 3. **Cortex-M comes early.** It is a target of its own, `arch_id::thumb`, since it needs Thumb-2, a different encoder
    from A32 (`arch_id::arm`, Armv7-A). It means Armv7-M and later; Armv6-M (Cortex-M0) has too little of Thumb-2.
 4. **Profiles like RVA23**, with floating point only in the application profile.
 
 Open, with a recommendation that the text above assumes:
 
-5. **When vectors are needed.** Leaving `v128` out keeps the first version small, but microGPU's RVV code would keep
-   going through helpers.
+5. **When vectors are needed.** Leaving `v128` out keeps the first version small, but guest vector code would have to go
+   through helpers.
 6. **The engine's answers.** Slow blocks let the engine go on, or stop with the state it has left in memory. The
    alternative, always leaving the fragment for MMIO and entering it again, needs no new construct, but costs every
    device access a dispatch, and splits each fragment at every access that might be one.
