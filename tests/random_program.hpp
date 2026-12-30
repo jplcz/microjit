@@ -1,0 +1,426 @@
+// SPDX-FileCopyrightText: 2026 Jarosław Pelczar
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+#pragma once
+
+/** @file random_program.hpp
+ * @brief Random programs in the text format, to compare code generators with the interpreter.
+ *
+ * Each has a host function `@f(ptr, i64, i64, i32, i16, i8, i1, i64) -> (i64, i64)`, whose pointer is to 256 bytes, and
+ * which always returns. It calls internal functions, and the externals `@mix(i32, i64) -> i64`,
+ * `@many(i64, i32, i16, i8, i1, i64, i64, i32, i64) -> (i64, i32)` and `@touch(ptr, i32) -> i1`.
+ */
+
+#include <cstddef>
+#include <cstdint>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace microjit_test {
+
+class random_program {
+public:
+  explicit random_program(std::uint32_t seed) : random_(seed) {}
+
+  std::string make() {
+    text_ = "profile kernel.1\nregion @m\n"
+            "external @mix(i32, i64) -> i64 pure\n"
+            "external @many(i64, i32, i16, i8, i1, i64, i64, i32, i64) -> (i64, i32) pure\n"
+            "external @touch(ptr, i32) -> i1\n";
+    const std::string rest = ", %b: i64, %c: i64, %d: i32, %e: i16, %g: i8, %h: i1, %i: i64";
+    // Later functions are called by earlier ones, so nothing recurses.
+    functions_ = 1U + below(3);
+    for (unsigned n = 0; n < functions_; ++n) {
+      const bool host = n == 0U;
+      text_ += host ? "func host @f(%p: ptr" + rest + ") -> (i64, i64) {\n"
+                    : "func @g" + std::to_string(n) + "(%p: ptr" + rest + ") -> (i64, i64) {\n";
+      function(n);
+    }
+    return text_;
+  }
+
+private:
+  struct named {
+    std::string name;
+    std::string type;
+  };
+  using pool = std::vector<named>;
+
+  std::uint32_t below(std::uint32_t n) { return static_cast<std::uint32_t>(random_() % n); }
+  bool one_in(std::uint32_t n) { return below(n) == 0U; }
+  template <class T> T any(const std::vector<T> &from) {
+    return from.at(below(static_cast<std::uint32_t>(from.size())));
+  }
+  std::string fresh() { return "%v" + std::to_string(next_++); }
+  std::string label(const std::string &stem) { return "^" + stem + std::to_string(next_++); }
+  /// Writes a line, in which `$i32` stands for some value of that type.
+  void line(const std::string &pattern) {
+    std::string filled = "  ";
+    for (std::size_t at = 0; at < pattern.size();) {
+      if (pattern.at(at) != '$') {
+        filled.push_back(pattern.at(at++));
+        continue;
+      }
+      std::size_t end = at + 2U;
+      while (end < pattern.size() && pattern.at(end) >= '0' && pattern.at(end) <= '9') {
+        ++end;
+      }
+      filled += use(pattern.substr(at + 1U, end - at - 1U));
+      at = end;
+    }
+    text_ += filled + "\n";
+  }
+
+  std::string constant(const std::string &type) {
+    const unsigned bits = type == "i1" ? 1U : type == "i8" ? 8U : type == "i16" ? 16U : type == "i32" ? 32U : 64U;
+    const std::uint64_t mask = ~std::uint64_t{0} >> (64U - bits);
+    const std::uint64_t small = below(200);
+    const std::uint64_t upper = random_();
+    const std::uint64_t lower = random_();
+    const std::vector<std::uint64_t> some{0,     1,           mask,        mask >> 1U, (mask >> 1U) + 1U,
+                                          small, 0x80000000U, 0xFFFFFFFFU, 0x7FFFFFFF, upper << 32U | lower};
+    const std::uint64_t chosen = any(some);
+    return std::to_string(chosen & mask);
+  }
+  /// A value of this type, or a constant.
+  std::string use(const std::string &type) {
+    std::vector<std::string> fitting;
+    for (const named &each : values_) {
+      if (each.type == type) {
+        fitting.push_back(each.name);
+      }
+    }
+    if (fitting.empty() || one_in(6)) {
+      return constant(type);
+    }
+    // Both values that were just made, and old ones, which have to be kept somewhere.
+    return one_in(2) ? fitting.at(fitting.size() - 1U) : any(fitting);
+  }
+  void define(const std::string &type, const std::string &what) {
+    const std::string name = fresh();
+    line(name + " = " + what);
+    values_.push_back({name, type});
+  }
+  void define(const std::string &first, const std::string &second, const std::string &what) {
+    const std::string a = fresh();
+    const std::string b = fresh();
+    line(a + ", " + b + " = " + what);
+    values_.push_back({a, first});
+    values_.push_back({b, second});
+  }
+
+  std::string integer_type() {
+    const std::uint32_t at = below(static_cast<std::uint32_t>(types_.size()));
+    return types_.at(at);
+  }
+  std::string wider(const std::string &than) {
+    const std::size_t at = index(than);
+    const std::uint32_t more = below(static_cast<std::uint32_t>(types_.size() - at - 1U));
+    return types_.at(at + 1U + more);
+  }
+  [[nodiscard]] std::size_t index(const std::string &type) const {
+    std::size_t i = 0;
+    while (types_.at(i) != type) {
+      ++i;
+    }
+    return i;
+  }
+
+  /// An address in the memory, with room for 8 bytes, and an offset.
+  std::string pointer() {
+    const std::string masked = fresh();
+    const std::string at = fresh();
+    const bool forward = one_in(2);
+    if (forward) {
+      line(masked + " = and.i64 $i64, 0xe8");
+      line(at + " = ptradd %p, " + masked);
+    } else {
+      line(masked + " = or.i8 $i8, 0x80"); // -128 to -1, from the middle on
+      const std::string middle = fresh();
+      line(middle + " = ptradd %p, i32 136");
+      line(at + " = ptradd_s " + middle + ", " + masked);
+    }
+    const int offset = static_cast<int>(below(17)) - (forward ? 0 : 8);
+    return at + " + " + std::to_string(offset);
+  }
+  const std::string arguments = "(%p, $i64, $i64, $i32, $i16, $i8, $i1, $i64)";
+
+  /// A value of this type, with the type in front if it is a constant.
+  std::string typed(const std::string &type) {
+    const std::string value = use(type);
+    return value.at(0) == '%' ? value : type + " " + value;
+  }
+
+  void operation(unsigned function, bool may_enter_slow) {
+    const std::vector<std::string> binary{"add",  "sub",  "mul",  "umulh", "smulh", "udiv", "sdiv",
+                                          "urem", "srem", "and",  "or",    "xor",   "shl",  "lshr",
+                                          "ashr", "rotl", "rotr", "umin",  "umax",  "smin", "smax"};
+    const std::vector<std::string> one{"neg", "not", "clz", "ctz", "popcnt"};
+    const std::vector<std::string> conditions{"eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge"};
+    const std::vector<std::string> overflows{"sadd_overflow", "ssub_overflow", "smul_overflow", "umul_overflow"};
+    const std::string t = integer_type();
+    const std::string memory = t == "i1" ? "i32" : t;
+    const std::string some = "$" + t;
+    const std::string stored = "$" + memory;
+    const std::string condition = any(conditions);
+    const bool first = one_in(2);
+    const std::uint32_t kind = below(may_enter_slow ? 20U : 17U);
+    if (kind == 9U || kind == 10U || kind == 17U || kind == 18U) {
+      return access(kind, memory);
+    }
+    switch (kind) {
+    case 0: {
+      const std::string op = any(one);
+      return define(t, op + "." + t + " " + some);
+    }
+    case 1:
+      return define("i1", "icmp." + condition + "." + t + " " + some + ", " + some);
+    case 2: {
+      const std::string op = any(overflows);
+      return define(t, "i1", op + "." + t + " " + some + ", " + some);
+    }
+    case 3:
+      return define(t, "i1", (first ? "add_carry." : "sub_borrow.") + t + " " + some + ", " + some + ", $i1");
+    case 4: {
+      const std::string name = fresh();
+      line(name + " = icmp." + condition + ".i32 $i32, $i32");
+      return define(t, "select." + t + " " + name + ", " + some + ", " + some);
+    }
+    case 5:
+      return define(t, "select." + t + " $i1, " + some + ", " + some);
+    case 6:
+    case 7: {
+      const std::string from = t == "i64" ? "i8" : t;
+      const std::string to = wider(from);
+      const std::string value = typed(from);
+      return define(to, (first ? "zext." : "sext.") + to + " " + value);
+    }
+    case 8: {
+      const std::string to = t == "i64" ? "i8" : t;
+      const std::string from = wider(to);
+      const std::string value = typed(from);
+      return define(to, "trunc." + to + " " + value);
+    }
+    case 11: {
+      const std::string swapped = t == "i1" || t == "i8" ? "i64" : t;
+      return define(swapped, "bswap." + swapped + " $" + swapped);
+    }
+    case 12:
+      return external();
+    case 13: {
+      std::vector<std::string> later;
+      for (unsigned n = functions_ - 1U; n > function; --n) {
+        later.push_back("@g" + std::to_string(n));
+      }
+      if (later.empty()) {
+        return external();
+      }
+      const std::string callee = any(later);
+      return define("i64", "i64", "call " + callee + arguments);
+    }
+    case 19:
+      return define(memory, "detour." + memory + " $i1, " + stored + ", ^slow_" + memory + "($i64, $i32)");
+    default: {
+      const std::string op = any(binary);
+      return define(t, op + "." + t + " " + some + ", " + some);
+    }
+    }
+  }
+
+  void access(std::uint32_t kind, const std::string &memory) {
+    const std::vector<std::string> orders{"", ", le", ", be", ", be, volatile"};
+    const std::string order = any(orders);
+    const std::string where = " @m, " + pointer() + order;
+    const std::string stored = " @m, $" + memory + where.substr(3);
+    switch (kind) {
+    case 9:
+      return define(memory, "load." + memory + where);
+    case 10:
+      return line("store." + memory + stored);
+    case 17:
+      return define(memory, "load." + memory + where + ", when $i1, else ^slow_" + memory + "($i64, $i32)");
+    default:
+      return line("store." + memory + stored + ", when $i1, else ^slow_store($i8)");
+    }
+  }
+
+  void external() {
+    switch (below(3)) {
+    case 0:
+      return define("i64", "call @mix($i32, $i64)");
+    case 1:
+      return define("i64", "i32", "call @many($i64, $i32, $i16, $i8, $i1, $i64, $i64, $i32, $i64)");
+    default:
+      return define("i1", "call @touch(%p, $i32)");
+    }
+  }
+
+  void guard() {
+    // Usually true, or little would run after the first ones.
+    const std::string likely = fresh();
+    const std::string against = constant("i32");
+    const bool first = one_in(2);
+    line(likely + " = icmp.ne.i32 $i32, " + against);
+    line("guard " + likely + ", " + (first ? "^out1($i64, $i64)" : "^out2($i16)"));
+  }
+
+  void statements(unsigned function, unsigned depth, unsigned count) {
+    for (; count > 0U; --count) {
+      const std::uint32_t kind = below(16);
+      if (kind == 0U && depth < 3U) {
+        either(function, depth);
+      } else if (kind == 1U && depth < 3U) {
+        loop(function, depth);
+      } else if (kind == 2U) {
+        guard();
+      } else {
+        operation(function, true);
+      }
+    }
+  }
+
+  void either(unsigned function, unsigned depth) {
+    const std::string then = label("then");
+    const std::string otherwise = label("else");
+    const std::string after = label("after");
+    const bool skips = one_in(3);
+    line("br_if $i1, " + then + ", " + (skips ? after + "($i64, $i8)" : otherwise));
+    const pool before = values_;
+    for (const std::string &each : skips ? std::vector<std::string>{then} : std::vector<std::string>{then, otherwise}) {
+      text_ += each + ":\n";
+      const std::uint32_t count = below(6);
+      statements(function, depth + 1U, count);
+      line("br " + after + "($i64, $i8)");
+      values_ = before;
+    }
+    parameters(after, {"i64", "i8"});
+  }
+
+  /// The values go around in circles, which makes the moves at the end difficult.
+  void loop(unsigned function, unsigned depth) {
+    const std::string head = label("loop");
+    const std::string done = label("done");
+    const std::vector<std::string> kinds{"i64", "i64", "i32", "i32", "i16"};
+    const std::uint32_t rounds = 1U + below(4);
+    std::string start = "(" + std::to_string(rounds);
+    for (const std::string &kind : kinds) {
+      start += ", $" + kind;
+    }
+    line("br " + head + start + ")");
+    std::vector<std::string> all{"i32"};
+    for (const std::string &kind : kinds) {
+      all.push_back(kind);
+    }
+    // Nothing else may use the counter: it is not among the values.
+    pool known = values_;
+    values_.clear();
+    parameters(head, all);
+    const pool inside = values_;
+    for (std::size_t i = 1; i < inside.size(); ++i) {
+      known.push_back(inside.at(i));
+    }
+    values_ = known;
+    const std::uint32_t count = 1U + below(8);
+    statements(function, depth + 1U, count);
+    const std::string left = fresh();
+    const std::string more = fresh();
+    line(left + " = sub.i32 " + inside.at(0).name + ", 1");
+    line(more + " = icmp.ne.i32 " + left + ", 0");
+    std::string again = "(" + left;
+    for (const std::size_t other : {std::size_t{2}, std::size_t{1}, std::size_t{4}, std::size_t{3}}) {
+      const bool turns = one_in(2);
+      again += ", " + (turns ? inside.at(other).name : "$" + inside.at(other).type);
+    }
+    again += ", $i16)";
+    line("br_if " + more + ", " + head + again + ", " + done);
+    text_ += done + ":\n";
+  }
+
+  void parameters(const std::string &block, const std::vector<std::string> &types) {
+    std::string list;
+    for (const std::string &type : types) {
+      const std::string name = fresh();
+      list += (list.empty() ? "" : ", ") + name + ": " + type;
+      values_.push_back({name, type});
+    }
+    text_ += block + "(" + list + "):\n";
+  }
+
+  void function(unsigned index) {
+    const pool own{{"%b", "i64"}, {"%c", "i64"}, {"%d", "i32"}, {"%e", "i16"},
+                   {"%g", "i8"},  {"%h", "i1"},  {"%i", "i64"}};
+    values_ = own;
+    text_ += "^entry:\n";
+    const std::uint32_t count = 5U + below(40);
+    statements(index, 0, count);
+    // Everything that is still alive counts, so that some of it has to be in memory.
+    std::string sum = "$i64";
+    const pool alive = values_;
+    for (const named &each : alive) {
+      if (each.type == "i64" && !one_in(3)) {
+        const std::string next = fresh();
+        line(next + " = xor.i64 " + sum + ", " + each.name);
+        sum = next;
+      }
+    }
+    if (index > 0U && functions_ - index > 1U && one_in(3)) {
+      line("tail_call @g" + std::to_string(index + 1U) + arguments);
+    } else {
+      line("ret " + sum + ", $i64");
+    }
+    const std::vector<std::string> types = types_;
+    for (const std::string &type : types) {
+      if (type != "i1") {
+        values_ = own;
+        text_ += "slow ";
+        parameters_with_result("^slow_" + type, {"i64", "i32"}, type);
+        rare(index);
+        line("resume $" + type);
+      }
+    }
+    values_ = own;
+    text_ += "slow ";
+    parameters("^slow_store", {"i8"});
+    rare(index);
+    line("resume");
+    values_ = own;
+    text_ += "exit ";
+    parameters("^out1", {"i64", "i64"});
+    rare(index, false);
+    line("ret $i64, $i64");
+    values_ = own;
+    text_ += "exit ";
+    parameters("^out2", {"i16"});
+    line("ret $i64, $i64");
+    text_ += "}\n";
+  }
+
+  void parameters_with_result(const std::string &block, const std::vector<std::string> &types,
+                              const std::string &gives) {
+    parameters(block, types);
+    text_.erase(text_.size() - 2U);
+    text_ += " -> " + gives + ":\n";
+  }
+
+  void rare(unsigned function, bool guards = true) {
+    for (unsigned n = below(8); n > 0U; --n) {
+      if (guards && one_in(5)) {
+        guard();
+      } else {
+        operation(function, false);
+      }
+    }
+  }
+
+  std::mt19937 random_;
+  std::string text_;
+  pool values_;
+  unsigned next_ = 0;
+  unsigned functions_ = 0;
+  const std::vector<std::string> types_{"i1", "i8", "i16", "i32", "i64"};
+};
+
+} // namespace microjit_test

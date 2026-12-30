@@ -8,4 +8,6 @@
 - `ir/text.hpp`: the IR as text, a printer and a parser.
 - `ir/interpreter.hpp`: the reference interpreter, which runs verified IR without generating code.
 - `os/linux.hpp`: the OS backend for Linux programs.
-- `arch/x86_64/encoder.hpp`: machine code for x86-64. There is no code generator that uses it yet.
+- `arch/x86_64/encoder.hpp`: machine code for x86-64.
+- `codegen/x86_64.hpp`: the code generator for x86-64, with the register allocation in `codegen/allocation.hpp`.
+- `codegen/placement.hpp`: puts generated code into executable memory, through an OS backend.

@@ -16,9 +16,9 @@ It is built on [`jplcz_reloco`](https://github.com/jplcz/reloco) and
 programs. It allocates only from an allocator you give it, throws nothing, and reaches the operating system only through
 a backend that you can write yourself.
 
-> **Status: design.** There is no code generator yet. What exists is the build, the OS backend contract, the design
-> of the IR, and its first parts: types, profiles, integer operations, the module with its builder
-> and verifier, the text format, and an interpreter.
+> **Status: early.** IR can be built from C++ or read from text, checked, interpreted, and compiled for x86-64 with the
+> System V calling convention. There is a backend for Linux programs. Other architectures, floating point, atomics and an
+> optimizer are still missing.
 
 | Document | Covers |
 |---|---|

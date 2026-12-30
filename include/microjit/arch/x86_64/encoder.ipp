@@ -122,9 +122,19 @@ MICROJIT_API void encoder::move_immediate(reg to, std::uint64_t n) noexcept {
     digit(width::w64, 0xC7, 0, to);
     put_sized(width::w32, low);
   } else {
-    short_form(0xB8, width::w64, to);
-    put32(static_cast<std::uint32_t>(n));
-    put32(static_cast<std::uint32_t>(n >> 32U));
+    move_address(to, n);
+  }
+}
+
+MICROJIT_API void encoder::move_address(reg to, std::uint64_t n) noexcept {
+  short_form(0xB8, width::w64, to);
+  put32(static_cast<std::uint32_t>(n));
+  put32(static_cast<std::uint32_t>(n >> 32U));
+}
+
+MICROJIT_API void encoder::align(std::size_t size) noexcept {
+  while (!failed_ && code_.size() % size != 0U) {
+    put(0xCC);
   }
 }
 

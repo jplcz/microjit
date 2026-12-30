@@ -33,6 +33,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace microjit::arch::x86_64 {
 
@@ -94,6 +95,8 @@ public:
   void move(width w, reg to, reg from) noexcept { rr(w == width::w64 ? w : width::w32, 0x89, to, from); }
   /** @brief All 64 bits, in the shortest way that leaves the flags alone. */
   MICROJIT_API void move_immediate(reg to, std::uint64_t n) noexcept;
+  /** @brief All 64 bits, always in 10 bytes, of which the last 8 are @p n: for addresses that are filled in later. */
+  MICROJIT_API void move_address(reg to, std::uint64_t n) noexcept;
   /** @brief Loads and extends to 64 bits with zeros. */
   MICROJIT_API void load(width w, reg to, memory from) noexcept;
   void store(width w, memory to, reg from) noexcept { rm(w, sized(w, 0x88), from, to); }
@@ -152,8 +155,20 @@ public:
   /** @brief `ud2`, an instruction that faults. */
   void trap() noexcept { opcode(0x0F0B); }
 
+  /** @brief Fills up to a multiple of @p size, a power of two, with instructions that trap. */
+  MICROJIT_API void align(std::size_t size) noexcept;
+  [[nodiscard]] std::size_t size() const noexcept { return code_.size(); }
+
   /** @brief Resolves the jumps. An error if memory has run out before, or a label that is used was never bound. */
   [[nodiscard]] MICROJIT_API reloco::result<void> try_finish() noexcept;
+  /** @brief Where @p l is, or a number greater than any code if it is not bound. */
+  [[nodiscard]] std::uint32_t position(label l) const noexcept { return labels_[l.index]; }
+  /** @brief Hands over the code. The encoder is only good for being destroyed then. */
+  [[nodiscard]] reloco::vector<std::uint8_t> take() noexcept {
+    reloco::vector<std::uint8_t> taken(code_.get_allocator());
+    std::swap(taken, code_);
+    return taken;
+  }
   [[nodiscard]] reloco::span<const std::uint8_t> code() const noexcept RELOCO_LIFETIMEBOUND { return code_; }
 
 private:
