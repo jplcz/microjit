@@ -1,0 +1,23 @@
+// SPDX-FileCopyrightText: 2026 Jarosław Pelczar <jarek@jpelczar.com>
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+#pragma once
+
+/**
+ * @file microjit_compile.hpp
+ * @brief Every header of microjit: for the one translation unit that builds it as a shared library.
+ *
+ * With `MICROJIT_SHARED` and `MICROJIT_SHARED_BUILD` defined, including this emits every `MICROJIT_API` function. CMake
+ * does it for you (`JPLCZ_MICROJIT_BUILD_SHARED`, target `jplcz_microjit::microjit-so`); to put microjit into a library
+ * of your own, link that library to `jplcz_microjit::microjit-shared-export` and include this in one file. New headers
+ * are added here.
+ */
+
+#include <microjit/arch/arch.hpp>
+#include <microjit/detail/compat.hpp>
+#include <microjit/ir/eval.hpp>
+#include <microjit/ir/profile.hpp>
+#include <microjit/ir/type.hpp>
+#include <microjit/os/backend.hpp>
+#include <microjit/os/backend_archetype.hpp>
