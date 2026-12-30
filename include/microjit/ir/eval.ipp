@@ -27,6 +27,33 @@ namespace detail {
   return (a >> 32U) * (b >> 32U) + (high_low >> 32U) + (low_high >> 32U);
 }
 
+struct quotient_and_remainder {
+  std::uint64_t quotient = 0;
+  std::uint64_t remainder = 0;
+};
+
+/** @brief a / b and a % b for b != 0. A 32-bit kernel has no helper for 64-bit division, so none is called there. */
+[[nodiscard]] constexpr quotient_and_remainder divide(std::uint64_t a, std::uint64_t b) noexcept {
+  if constexpr (sizeof(void *) >= sizeof(std::uint64_t)) {
+    return {a / b, a % b};
+  }
+  if (((a | b) >> 32U) == 0U) {
+    const auto small_a = static_cast<std::uint32_t>(a);
+    const auto small_b = static_cast<std::uint32_t>(b);
+    return {small_a / small_b, small_a % small_b};
+  }
+  quotient_and_remainder r;
+  for (unsigned bit = 64; bit-- > 0U;) {
+    const bool carry = (r.remainder >> 63U) != 0U; // the remainder can need 65 bits for a moment
+    r.remainder = (r.remainder << 1U) | ((a >> bit) & 1U);
+    if (carry || r.remainder >= b) {
+      r.remainder -= b;
+      r.quotient |= std::uint64_t{1} << bit;
+    }
+  }
+  return r;
+}
+
 /** @brief a / b or a % b for b != 0, from magnitudes and signs. The least value by -1 needs no special case. */
 [[nodiscard]] constexpr std::uint64_t divide_signed(type t, std::uint64_t a, std::uint64_t b, bool remainder) noexcept {
   const std::uint64_t mask = int_mask(t);
@@ -34,7 +61,7 @@ namespace detail {
   const bool b_negative = (b & int_sign(t)) != 0U;
   const std::uint64_t dividend = a_negative ? (0U - a) & mask : a;
   const std::uint64_t divisor = b_negative ? (0U - b) & mask : b;
-  const std::uint64_t magnitude = remainder ? dividend % divisor : dividend / divisor;
+  const std::uint64_t magnitude = remainder ? divide(dividend, divisor).remainder : divide(dividend, divisor).quotient;
   const bool negative = remainder ? a_negative : a_negative != b_negative;
   return negative ? 0U - magnitude : magnitude;
 }
@@ -46,7 +73,7 @@ MICROJIT_API std::uint64_t eval(int_op op, type t, std::uint64_t a, std::uint64_
   const std::uint64_t mask = detail::int_mask(t);
   a &= mask;
   b &= mask;
-  const unsigned amount = static_cast<unsigned>(b % bits);
+  const unsigned amount = static_cast<unsigned>(b) & (bits - 1U); // the width is a power of two
   const bool negative = (a & detail::int_sign(t)) != 0U;
   const bool signed_less = detail::signed_order(t, a) < detail::signed_order(t, b);
   std::uint64_t r = 0;
@@ -70,13 +97,13 @@ MICROJIT_API std::uint64_t eval(int_op op, type t, std::uint64_t a, std::uint64_
     r -= (b & detail::int_sign(t)) != 0U ? a : 0U;
     break;
   case int_op::udiv:
-    r = b == 0U ? mask : a / b;
+    r = b == 0U ? mask : detail::divide(a, b).quotient;
     break;
   case int_op::sdiv:
     r = b == 0U ? mask : detail::divide_signed(t, a, b, false);
     break;
   case int_op::urem:
-    r = b == 0U ? a : a % b;
+    r = b == 0U ? a : detail::divide(a, b).remainder;
     break;
   case int_op::srem:
     r = b == 0U ? a : detail::divide_signed(t, a, b, true);

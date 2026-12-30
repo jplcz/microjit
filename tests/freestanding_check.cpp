@@ -17,5 +17,11 @@ void *memset(void *to, int, std::size_t) noexcept { return to; }
 int memcmp(const void *, const void *, std::size_t) noexcept { return 0; }
 std::size_t strlen(const char *) noexcept { return 0; }
 
+#if defined(__arm__)
+// Armv7-A may lack a divide instruction, so 32-bit division calls `__aeabi_uidiv`, which every Arm kernel has. libgcc's
+// one, used here, reports a division by 0 with this. microjit never divides by 0.
+int raise(int) noexcept { return 0; }
+#endif
+
 [[noreturn]] void microjit_test_panic(const char *, const char *, int, const char *) noexcept { __builtin_trap(); }
 }

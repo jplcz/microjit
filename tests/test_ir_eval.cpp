@@ -161,6 +161,17 @@ TEST_F(IrEval, DivisionNeverTraps) {
   EXPECT_EQ(eval(int_op::srem, type::i64, least, ones), 0U);
 }
 
+// The model skips i64 on 32-bit targets, where the division is microjit's own.
+TEST_F(IrEval, Division64) {
+  std::mt19937_64 random(2);
+  for (int i = 0; i < 20000 && !HasFailure(); ++i) {
+    const std::uint64_t a = random() >> (random() % 64U);
+    const std::uint64_t b = (random() >> (random() % 64U)) | 1U;
+    EXPECT_EQ(eval(int_op::udiv, type::i64, a, b), a / b) << a << " / " << b;
+    EXPECT_EQ(eval(int_op::urem, type::i64, a, b), a % b) << a << " % " << b;
+  }
+}
+
 TEST_F(IrEval, UpperHalfOf64BitProducts) {
   constexpr std::uint64_t ones = ~std::uint64_t{0};
   EXPECT_EQ(eval(int_op::umulh, type::i64, ones, ones), ones - 1U);
