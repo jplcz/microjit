@@ -4,3 +4,4 @@
 
 - Project scaffold: header-only CMake package, optional shared library, OS backend contract, and the design of the IR.
 - `ir/type.hpp`, `ir/profile.hpp`, `ir/eval.hpp`: IR types, profiles, and the integer operations on numbers.
+- `ir/module.hpp`, `ir/builder.hpp`, `ir/verifier.hpp`: the IR in memory, building it from C++, and checking it.

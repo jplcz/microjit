@@ -1,0 +1,519 @@
+// SPDX-FileCopyrightText: 2026 Jarosław Pelczar
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+/** @file verifier.ipp
+ * @brief Out-of-line bodies for `verifier.hpp`, which includes this inside `namespace microjit::ir`.
+ */
+
+namespace detail {
+
+/** @brief Reads the operands of one instruction in order, and remembers the first thing that is wrong. */
+class RELOCO_POINTER operand_checker {
+public:
+  operand_checker(const module &m RELOCO_LIFETIMEBOUND, const function &f RELOCO_LIFETIMEBOUND,
+                  const instruction &in) noexcept
+      : m_(m), f_(f), words_(f.operands(in)) {}
+
+  void require(bool holds, const char *RELOCO_STATIC_STR message) noexcept {
+    if (!holds && message_ == nullptr) {
+      message_ = message;
+    }
+  }
+
+  void integers_only(type t) noexcept { require(is_integer(t), "the operation is for integers"); }
+  void results(bool match) noexcept { require(match, "the results have the wrong types"); }
+
+  [[nodiscard]] std::uint32_t word() noexcept {
+    if (at_ >= words_.size()) {
+      require(false, "too few operands");
+      return handle<void>::none;
+    }
+    return words_[at_++];
+  }
+
+  void value_of(type expected) noexcept {
+    const std::uint32_t index = word();
+    if (index >= f_.values().size()) {
+      require(false, "an operand is not a value of this function");
+      return;
+    }
+    require(f_.values()[index].of == expected, "an operand has the wrong type");
+  }
+
+  void values_of(reloco::span<const type> expected) noexcept {
+    require(words_.size() - at_ == expected.size(), "the number of values does not match");
+    for (std::size_t i = 0; i < expected.size() && ok(); ++i) {
+      value_of(expected[i]);
+    }
+  }
+
+  /** @brief A block and its arguments. Empty if it is no block, which has been reported then. */
+  [[nodiscard]] reloco::optional<block_info> target() noexcept {
+    const std::uint32_t index = word();
+    const std::uint32_t count = word();
+    if (index >= f_.blocks().size()) {
+      require(false, "a target is not a block of this function");
+      return reloco::nullopt;
+    }
+    const block_info b = f_.blocks()[index];
+    require(index != 0U, "the entry block cannot be a target");
+    require(count == b.shape.parameter_count, "a block is given the wrong number of arguments");
+    const reloco::span<const type> expected = m_.parameters(b.shape);
+    for (std::size_t i = 0; i < expected.size() && ok(); ++i) {
+      value_of(expected[i]);
+    }
+    return b;
+  }
+
+  /** @brief The target of a branch. */
+  void branch() noexcept {
+    const reloco::optional<block_info> b = target();
+    require(!b || b.value().kind != block_kind::slow, "a slow block is not entered by a branch or guard");
+  }
+
+  /** @brief The target of a guard. */
+  void leave() noexcept {
+    const reloco::optional<block_info> b = target();
+    require(!b || b.value().kind == block_kind::exit, "a guard needs an exit block");
+  }
+
+  /** @brief A slow block that gives @p result, or nothing if that is empty. */
+  void slow(reloco::optional<type> result) noexcept {
+    const reloco::optional<block_info> b = target();
+    if (!b) {
+      return;
+    }
+    require(b.value().kind == block_kind::slow, "the target must be a slow block");
+    const reloco::span<const type> given = m_.results(b.value().shape);
+    require(result ? given.size() == 1U && given[0] == result.value() : given.empty(),
+            "the slow block has other results");
+  }
+
+  [[nodiscard]] bool ok() const noexcept { return message_ == nullptr; }
+  [[nodiscard]] const char *RELOCO_STATIC_STR finish() noexcept {
+    require(at_ == words_.size(), "too many operands");
+    return message_;
+  }
+
+private:
+  const module &m_;
+  const function &f_;
+  reloco::span<const std::uint32_t> words_;
+  std::size_t at_ = 0;
+  const char *RELOCO_STATIC_STR message_ = nullptr;
+};
+
+/** @brief The results of @p in have the types @p expected. */
+[[nodiscard]] inline bool gives(const function &f, const instruction &in, reloco::span<const type> expected) noexcept {
+  const reloco::span<const value_info> values = f.values();
+  if (in.result_count != expected.size() || in.first_result > values.size() ||
+      values.size() - in.first_result < expected.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    if (values[in.first_result + i].of != expected[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] inline bool gives(const function &f, const instruction &in, type expected) noexcept {
+  const reloco::array<type, 1> one{{expected}};
+  return gives(f, in, one);
+}
+
+[[nodiscard]] inline bool gives_with_flag(const function &f, const instruction &in) noexcept {
+  const reloco::array<type, 2> both{{in.of, type::i1}};
+  return gives(f, in, both);
+}
+
+/** @brief The type of the first value operand, or `i1` if there is none; `operand_checker` reports that. */
+[[nodiscard]] inline type first_type(const function &f, const instruction &in) noexcept {
+  const reloco::span<const std::uint32_t> words = f.operands(in);
+  return !words.empty() && words[0] < f.values().size() ? f.values()[words[0]].of : type::i1;
+}
+
+inline void check_access(operand_checker &check, const module &m, const instruction &in, bool stores) noexcept {
+  const std::uint32_t where = check.word();
+  static_cast<void>(check.word()); // the offset: any will do
+  check.require(where < m.regions().size(), "an access needs a region of this module");
+  check.require(!stores || where >= m.regions().size() || !m.regions()[where].read_only,
+                "a store into a region that is read-only");
+  check.require(in.of != type::i1, "i1 cannot be loaded or stored");
+  check.require(!in.flags.contains(attribute::little | attribute::big), "an access has one byte order");
+  if (stores) {
+    check.value_of(in.of);
+  }
+  check.value_of(type::ptr);
+  if (in.flags.contains(attribute::has_slow)) {
+    check.value_of(type::i1);
+    check.slow(stores ? reloco::optional<type>() : reloco::optional<type>(in.of));
+  }
+}
+
+inline void check_conversion(operand_checker &check, const function &f, const instruction &in) noexcept {
+  const type from = first_type(f, in);
+  if (!is_integer(from) || !is_integer(in.of)) {
+    check.require(false, "the conversion is between integers");
+    return;
+  }
+  const bool narrows = in.op == opcode::trunc;
+  check.require(narrows ? integer_bits(in.of) < integer_bits(from) : integer_bits(in.of) > integer_bits(from),
+                narrows ? "trunc needs a narrower type" : "zext and sext need a wider type");
+  check.value_of(from);
+}
+
+inline void check_call(operand_checker &check, const module &m, const function &f, const instruction &in) noexcept {
+  const std::uint32_t index = check.word();
+  if (index >= m.symbols().size()) {
+    check.require(false, "a call needs a function of this module");
+    return;
+  }
+  const symbol_info &callee = m.symbols()[index];
+  check.values_of(m.parameters(callee.shape));
+  if (in.op == opcode::call) {
+    check.require(callee.kind != symbol_kind::host, "generated code cannot call a host function");
+    check.require(gives(f, in, m.results(callee.shape)), "the call gives other results");
+    return;
+  }
+  const symbol_info &self = m.symbols()[f.self().index];
+  check.require(callee.kind == symbol_kind::internal && self.kind == symbol_kind::internal,
+                "a tail call is between internal functions");
+  const reloco::span<const type> theirs = m.results(callee.shape);
+  const reloco::span<const type> ours = m.results(self.shape);
+  bool same = theirs.size() == ours.size();
+  for (std::size_t i = 0; same && i < ours.size(); ++i) {
+    same = theirs[i] == ours[i];
+  }
+  check.require(same, "a tail call needs a function with the same results");
+}
+
+/** @brief The rules about which block may contain @p in. */
+inline void check_place(operand_checker &check, const module &m, const function &f, const instruction &in) noexcept {
+  if (in.parent >= f.blocks().size()) {
+    check.require(false, "an instruction needs a block of this function");
+    return;
+  }
+  const block_kind kind = f.blocks()[in.parent].kind;
+  if (in.op == opcode::resume) {
+    check.require(kind == block_kind::slow, "resume belongs in a slow block");
+    check.values_of(m.results(f.blocks()[in.parent].shape));
+  }
+  if (kind != block_kind::normal) {
+    check.require(in.op != opcode::br && in.op != opcode::br_if, "an exit or slow block does not branch");
+    check.require(in.op != opcode::detour && !in.flags.contains(attribute::has_slow),
+                  "an exit or slow block cannot enter a slow block");
+    check.require(kind != block_kind::exit || in.op != opcode::guard, "an exit block has no guards");
+  }
+}
+
+} // namespace detail
+
+MICROJIT_API const char *RELOCO_STATIC_STR check_instruction(const module &m, const function &f,
+                                                             const instruction &in) noexcept {
+  detail::operand_checker check(m, f, in);
+  const type t = in.of;
+
+  check.require(m.groups().contains(required_group(t)), "the type is not in the module's profile");
+  const bool access = in.op == opcode::load || in.op == opcode::store;
+  check.require(access || in.flags == attributes{}, "only accesses have attributes");
+  detail::check_place(check, m, f, in);
+
+  switch (in.op) {
+  case opcode::integer:
+    check.integers_only(t);
+    check.require(in.sub <= static_cast<std::uint8_t>(int_op::smax), "unknown operation");
+    check.value_of(t);
+    check.value_of(t);
+    check.results(detail::gives(f, in, t));
+    break;
+  case opcode::unary:
+    check.integers_only(t);
+    check.require(in.sub <= static_cast<std::uint8_t>(int_unary_op::bswap), "unknown operation");
+    check.require(in.sub != static_cast<std::uint8_t>(int_unary_op::bswap) || (t != type::i1 && t != type::i8),
+                  "bswap needs at least i16");
+    check.value_of(t);
+    check.results(detail::gives(f, in, t));
+    break;
+  case opcode::icmp:
+    check.require(is_integer(t) || t == type::ptr, "icmp is for integers and pointers");
+    check.require(in.sub <= static_cast<std::uint8_t>(int_cond::sge), "unknown condition");
+    check.value_of(t);
+    check.value_of(t);
+    check.results(detail::gives(f, in, type::i1));
+    break;
+  case opcode::overflow:
+    check.integers_only(t);
+    check.require(in.sub <= static_cast<std::uint8_t>(overflow_op::umul), "unknown operation");
+    check.value_of(t);
+    check.value_of(t);
+    check.results(detail::gives_with_flag(f, in));
+    break;
+  case opcode::add_carry:
+  case opcode::sub_borrow:
+    check.integers_only(t);
+    check.value_of(t);
+    check.value_of(t);
+    check.value_of(type::i1);
+    check.results(detail::gives_with_flag(f, in));
+    break;
+  case opcode::select:
+    check.value_of(type::i1);
+    check.value_of(t);
+    check.value_of(t);
+    check.results(detail::gives(f, in, t));
+    break;
+  case opcode::zext:
+  case opcode::sext:
+  case opcode::trunc:
+    detail::check_conversion(check, f, in);
+    check.results(detail::gives(f, in, t));
+    break;
+  case opcode::ptradd:
+  case opcode::ptradd_s:
+    check.integers_only(t); // `of` is the type of the index
+    check.value_of(type::ptr);
+    check.value_of(t);
+    check.results(detail::gives(f, in, type::ptr));
+    break;
+  case opcode::load:
+    detail::check_access(check, m, in, false);
+    check.results(detail::gives(f, in, t));
+    break;
+  case opcode::store:
+    detail::check_access(check, m, in, true);
+    check.results(in.result_count == 0U);
+    break;
+  case opcode::detour:
+    check.value_of(type::i1);
+    check.value_of(t);
+    check.slow(in.of);
+    check.results(detail::gives(f, in, t));
+    break;
+  case opcode::call:
+    detail::check_call(check, m, f, in);
+    break;
+  case opcode::tail_call:
+    detail::check_call(check, m, f, in);
+    check.results(in.result_count == 0U);
+    break;
+  case opcode::guard:
+    check.value_of(type::i1);
+    check.leave();
+    check.results(in.result_count == 0U);
+    break;
+  case opcode::source:
+    static_cast<void>(check.word());
+    check.results(in.result_count == 0U);
+    break;
+  case opcode::br:
+    check.branch();
+    check.results(in.result_count == 0U);
+    break;
+  case opcode::br_if:
+    check.value_of(type::i1);
+    check.branch();
+    check.branch();
+    check.results(in.result_count == 0U);
+    break;
+  case opcode::ret:
+    check.values_of(m.results(m.symbols()[f.self().index].shape));
+    check.results(in.result_count == 0U);
+    break;
+  case opcode::resume: // its operands: see check_place
+  case opcode::trap:
+    check.results(in.result_count == 0U);
+    break;
+  }
+  return check.finish();
+}
+
+namespace detail {
+
+/** @brief Immediate dominators of the normal blocks (Cooper, Harvey and Kennedy). Others are only left through. */
+class dominators {
+public:
+  static constexpr std::uint32_t none = handle<void>::none;
+
+  explicit dominators(reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept
+      : order_(alloc), number_(alloc), parent_(alloc), last_in_(alloc), edges_(alloc), stack_(alloc) {}
+
+  [[nodiscard]] reloco::result<void> try_compute(const function &f) noexcept {
+    const std::size_t count = f.blocks().size();
+    RELOCO_RETURN_IF_ERROR(number_.try_resize(count, none));
+    RELOCO_RETURN_IF_ERROR(parent_.try_resize(count, none));
+    RELOCO_RETURN_IF_ERROR(last_in_.try_resize(count, none));
+    RELOCO_RETURN_IF_ERROR(try_number(f));
+    parent_[0] = 0;
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (std::size_t i = order_.size() - 1U; i-- > 0U;) { // reverse postorder, without the entry, which is last
+        const std::uint32_t b = order_[i];
+        std::uint32_t best = none;
+        for (std::uint32_t e = last_in_[b]; e != none; e = edges_[e].next) {
+          const std::uint32_t from = edges_[e].from;
+          if (parent_[from] != none) {
+            best = best == none ? from : common(best, from);
+          }
+        }
+        if (parent_[b] != best) {
+          parent_[b] = best;
+          changed = true;
+        }
+      }
+    }
+    return {};
+  }
+
+  [[nodiscard]] bool reachable(std::uint32_t b) const noexcept { return number_[b] != none; }
+
+  /** @brief Every way to the reachable block @p b leads through @p a. */
+  [[nodiscard]] bool dominates(std::uint32_t a, std::uint32_t b) const noexcept {
+    while (b != a && b != 0U) {
+      b = parent_[b];
+    }
+    return b == a;
+  }
+
+private:
+  struct edge {
+    std::uint32_t from = 0;
+    std::uint32_t next = none; ///< Another edge to the same block.
+  };
+  struct frame {
+    std::uint32_t at = 0;
+    std::uint32_t next = 0; ///< The successor to look at next.
+  };
+
+  [[nodiscard]] std::uint32_t common(std::uint32_t a, std::uint32_t b) const noexcept {
+    while (a != b) {
+      while (number_[a] < number_[b]) {
+        a = parent_[a];
+      }
+      while (number_[b] < number_[a]) {
+        b = parent_[b];
+      }
+    }
+    return a;
+  }
+
+  /** @brief The normal block that is successor @p which of @p b, or `none`. */
+  [[nodiscard]] static std::uint32_t successor(const function &f, std::uint32_t b, std::uint32_t which) noexcept {
+    std::uint32_t found = none;
+    const instruction &last = f.instructions()[f.blocks()[b].last];
+    visit_operands(
+        f, last, [](value) {},
+        [&](block to, std::uint32_t) {
+          if (f.blocks()[to.index].kind == block_kind::normal && which-- == 0U) {
+            found = to.index;
+          }
+        });
+    return found;
+  }
+
+  /** @brief Postorder of the blocks that can be reached, and the edges between them. */
+  [[nodiscard]] reloco::result<void> try_number(const function &f) noexcept {
+    constexpr std::uint32_t seen = none - 1U;
+    number_[0] = seen;
+    RELOCO_RETURN_IF_ERROR(stack_.try_push_back(frame{}));
+    while (!stack_.empty()) {
+      frame &top = stack_[stack_.size() - 1U];
+      const std::uint32_t from = top.at;
+      const std::uint32_t to = successor(f, from, top.next++);
+      if (to == none) {
+        number_[from] = static_cast<std::uint32_t>(order_.size());
+        RELOCO_RETURN_IF_ERROR(order_.try_push_back(from));
+        RELOCO_RETURN_IF_ERROR(stack_.try_pop_back());
+        continue;
+      }
+      RELOCO_RETURN_IF_ERROR(edges_.try_push_back(edge{from, last_in_[to]}));
+      last_in_[to] = static_cast<std::uint32_t>(edges_.size() - 1U);
+      if (number_[to] == none) {
+        number_[to] = seen;
+        RELOCO_RETURN_IF_ERROR(stack_.try_push_back(frame{to, 0}));
+      }
+    }
+    return {};
+  }
+
+  reloco::vector<std::uint32_t> order_;
+  reloco::vector<std::uint32_t> number_;
+  reloco::vector<std::uint32_t> parent_;
+  reloco::vector<std::uint32_t> last_in_;
+  reloco::vector<edge> edges_;
+  reloco::vector<frame> stack_;
+};
+
+/** @brief The value @p v may be used by the instruction @p user (its index) in block @p b. */
+[[nodiscard]] inline const char *RELOCO_STATIC_STR check_use(const function &f, const dominators &tree, value v,
+                                                             std::uint32_t user, std::uint32_t b) noexcept {
+  const value_info &info = f.values()[v.index];
+  if (info.kind == value_kind::constant) {
+    return nullptr;
+  }
+  const bool result = info.kind == value_kind::result;
+  const std::uint32_t home = result ? f.instructions()[info.definition].parent : info.definition;
+  if (home == b) {
+    // Instructions are only appended to a block, so a greater index is a later place.
+    return !result || info.definition < user ? nullptr : "a value is used before it is defined";
+  }
+  if (!result && home == 0U) {
+    return nullptr;
+  }
+  if (f.blocks()[b].kind != block_kind::normal) {
+    return "an exit or slow block uses a value that was not passed to it";
+  }
+  if (f.blocks()[home].kind != block_kind::normal) {
+    return "a value of an exit or slow block is used outside of it";
+  }
+  // What cannot be reached never runs.
+  return !tree.reachable(b) || (tree.reachable(home) && tree.dominates(home, b))
+             ? nullptr
+             : "a value is used where it may not have been defined";
+}
+
+} // namespace detail
+
+MICROJIT_API reloco::expected<void, problem> verify(const module &m, const function &f,
+                                                    reloco::allocator_ref alloc) noexcept {
+  constexpr std::uint32_t none = handle<void>::none;
+  const auto blocks = f.blocks();
+  const auto instructions = f.instructions();
+  for (std::uint32_t b = 0; b < blocks.size(); ++b) {
+    if (blocks[b].last == none || !is_terminator(instructions[blocks[b].last].op)) {
+      return reloco::unexpected(problem{reloco::error::invalid_argument, "the block has no terminator", b, none});
+    }
+  }
+  for (std::uint32_t i = 0; i < instructions.size(); ++i) {
+    const instruction &in = instructions[i];
+    const char *RELOCO_STATIC_STR message = check_instruction(m, f, in);
+    if (message == nullptr && is_terminator(in.op) != (in.next == none)) {
+      message = "only the last instruction of a block is a terminator";
+    }
+    if (message != nullptr) {
+      return reloco::unexpected(problem{reloco::error::invalid_argument, message, in.parent, i});
+    }
+  }
+  detail::dominators tree(alloc);
+  if (auto computed = tree.try_compute(f); !computed) {
+    return reloco::unexpected(problem{computed.error(), "out of memory", none, none});
+  }
+  for (std::uint32_t i = 0; i < instructions.size(); ++i) {
+    const instruction &in = instructions[i];
+    const char *RELOCO_STATIC_STR message = nullptr;
+    visit_operands(
+        f, in,
+        [&](value v) {
+          if (message == nullptr) {
+            message = detail::check_use(f, tree, v, i, in.parent);
+          }
+        },
+        [](block, std::uint32_t) {});
+    if (message != nullptr) {
+      return reloco::unexpected(problem{reloco::error::invalid_argument, message, in.parent, i});
+    }
+  }
+  return {};
+}

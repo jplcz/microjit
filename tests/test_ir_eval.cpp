@@ -129,7 +129,7 @@ TEST_F(IrEval, WideTypesOnEdgesAndRandomValues) {
       continue;
     }
     const std::uint64_t mask = ~std::uint64_t{0} >> (64U - bits);
-    const auto pick = [&]() -> std::uint64_t {
+    auto pick = [&]() -> std::uint64_t {
       const std::uint64_t r = random();
       const std::uint64_t near = (r >> 8U) % 5U - 2U; // -2 to 2
       switch (r % 4U) {

@@ -3,11 +3,11 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 # reloco-tidy (reloco reloco-tidy/): every check of the plugin (borrow, send-sync, static-string, uninit, unsafe,
-# annotation, atomic-context, index). The plugin cannot be loaded from this file; pass --load=<libreloco-tidy.so> or use
+# annotation, atomic-context, index, surprise). The plugin cannot be loaded from this file; pass --load=<libreloco-tidy.so> or use
 # the jplcz_microjit_tidy target (cmake/MicrojitTidy.cmake).
 #
 # HeaderFilterRegex is limited to this repository's own headers: reloco, microfmt and structo are checked in
 # their own trees.
 Checks: '-*,reloco-*,bugprone-signal-handler'
 WarningsAsErrors: '*'
-HeaderFilterRegex: '.*/microjit/(include|src)/.*'
+HeaderFilterRegex: '.*/microjit/(include|src|tests)/.*'

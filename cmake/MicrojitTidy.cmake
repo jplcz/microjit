@@ -2,9 +2,8 @@
 #
 # SPDX-License-Identifier: BSD-2-Clause
 
-# jplcz_microjit_tidy: runs reloco-tidy over every header (through the units of the header check) with the repository's
-# .clang-tidy (reloco's "strict" profile, with the header filter limited to this project so that the
-# dependencies' own headers are not re-checked here). Kept as a separate target so normal builds stay fast.
+# jplcz_microjit_tidy: runs reloco-tidy over every header (through the units of the header check), src/ and tests/, with
+# the repository's .clang-tidy: all checks, as errors. Kept as a separate target so normal builds stay fast.
 #
 #   cmake -B build -DJPLCZ_MICROJIT_BUILD_TIDY=ON -DRELOCO_TIDY_PLUGIN=/path/to/libreloco-tidy.so
 #   ninja -C build jplcz_microjit_tidy
@@ -34,23 +33,32 @@ endif()
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-set(_jplcz_microjit_tidy_files "")
-foreach(target IN ITEMS jplcz_microjit_header_check_cxx17)
+# One target per file, so that the build tool runs them at the same time.
+add_custom_target(jplcz_microjit_tidy COMMENT "reloco-tidy (all checks, headers, src and tests)")
+set(_seen "")
+foreach(target IN ITEMS jplcz_microjit_header_check_cxx17 jplcz_microjit_so jplcz_microjit_header_only_tests
+                        jplcz_microjit_freestanding_check)
     if(NOT TARGET ${target})
+        message(WARNING "jplcz_microjit: no target ${target}; jplcz_microjit_tidy does not check its files")
         continue()
     endif()
     get_target_property(_sources ${target} SOURCES)
+    get_target_property(_directory ${target} SOURCE_DIR)
     foreach(source IN LISTS _sources)
-        cmake_path(ABSOLUTE_PATH source BASE_DIRECTORY "${PROJECT_SOURCE_DIR}" OUTPUT_VARIABLE _abs)
-        list(APPEND _jplcz_microjit_tidy_files "${_abs}")
+        cmake_path(ABSOLUTE_PATH source BASE_DIRECTORY "${_directory}" OUTPUT_VARIABLE _abs)
+        cmake_path(GET _abs STEM _name)
+        if(_name IN_LIST _seen)
+            continue()
+        endif()
+        list(APPEND _seen "${_name}")
+        add_custom_target(jplcz_microjit_tidy_${_name}
+            COMMAND "${_jplcz_microjit_tidy_bin}" "--load=${RELOCO_TIDY_PLUGIN}"
+                    "--config-file=${PROJECT_SOURCE_DIR}/.clang-tidy" --warnings-as-errors=*
+                    -p "${PROJECT_BINARY_DIR}" --quiet "${_abs}"
+            WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+            COMMENT "reloco-tidy ${_name}"
+            VERBATIM
+        )
+        add_dependencies(jplcz_microjit_tidy jplcz_microjit_tidy_${_name})
     endforeach()
 endforeach()
-
-add_custom_target(jplcz_microjit_tidy
-    COMMAND "${_jplcz_microjit_tidy_bin}" "--load=${RELOCO_TIDY_PLUGIN}"
-            "--config-file=${PROJECT_SOURCE_DIR}/.clang-tidy" --warnings-as-errors=*
-            -p "${PROJECT_BINARY_DIR}" --quiet ${_jplcz_microjit_tidy_files}
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-    COMMENT "reloco-tidy (strict profile)"
-    VERBATIM
-)

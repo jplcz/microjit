@@ -6,8 +6,10 @@ SPDX-License-Identifier: BSD-2-Clause
 
 # The microjit IR
 
-**Status: being implemented.** Types and profiles exist (`microjit/ir/type.hpp`, `profile.hpp`), and so do the
-integer operations on numbers (`eval.hpp`). The rest is a proposal. [Section 14](#14-decisions) lists what is
+**Status: being implemented.** In `microjit/ir/` there are types, profiles, the integer operations on numbers
+(`eval.hpp`), and the module with its builder and verifier (`module.hpp`, `builder.hpp`, `verifier.hpp`). Still missing
+in these are floating point, atomics, `switch`, `call_indirect`, `ptrtoint` and `inttoptr`, `stack_slot`, link slots and
+builder variables. The rest is a proposal. [Section 14](#14-decisions) lists what is
 decided and what is still open.
 
 This document defines the *input* of microjit: the intermediate representation (IR) that a program hands over to get
@@ -408,16 +410,20 @@ express the same things. The C++ names below are illustrative.
 
 ```cpp
 // All memory comes from the caller: an arena that is reset after each translation.
-ir::module module(arena.ref(), ir::profile::embedded_1);
-ir::region ctx = RELOCO_TRY(module.add_region("ctx"));
-ir::builder build = RELOCO_TRY(module.add_function("sum", signature));
+ir::module module = RELOCO_TRY(ir::module::try_create(arena.ref(), ir::profiles::embedded_1));
+ir::region ctx = RELOCO_TRY(module.try_add_region("ctx"));
+ir::builder build(module, RELOCO_TRY(module.try_add_function("next", parameters, results)));
 
-ir::value a = RELOCO_TRY(build.load(ir::type::i32, ctx, state, 44));   // state: the first parameter
-ir::value b = RELOCO_TRY(build.add(a, build.i32(1)));
+ir::value a = build.load(ir::type::i32, {ctx, build.parameter(0), 44, ir::attribute::aligned});
+ir::value one = build.constant(ir::type::i32, 1);
+ir::value next = build.integer(ir::int_op::add, a, one);
+build.ret({next});
+auto done = build.finish();                     // expected<void, ir::problem>
 ```
 
-Every call can fail for lack of memory. To keep frontends readable, the builder also remembers its first error:
-operations after it do nothing, and `finish()` returns it.
+Every call can fail, for lack of memory or because of a mistake. To keep frontends readable, none of them returns an
+error. The builder remembers the first one, operations after it do nothing, and `finish()` returns it, or what the
+verifier finds.
 
 ### From text
 
@@ -702,13 +708,13 @@ pointers:
 
 | Array | Entry |
 |---|---|
-| instructions | 16 bytes: opcode, type, attributes, and up to three operands or an index into the operand list (calls, guards and accesses with a slow block use the list) |
+| instructions | 24 bytes: opcode, type, attributes, where its operands and results are, its block, and the next one in it |
 | values | 8 bytes: type, and the instruction or block that defines it |
-| operand list | 4 bytes each, for calls, branch arguments and the like |
-| blocks | 16 bytes: first and last instruction, parameters, flags |
-| constants | 16 bytes, each distinct one once |
+| operand list | 4 bytes each: values, blocks, offsets |
+| blocks | 24 bytes: first and last instruction, types and values of the parameters, kind |
+| constants | 8 bytes; one that was used shortly before is used again |
 
-That is 24 to 32 bytes per instruction, or about 1 KiB for the first example above. Handles (`ir::value`, `ir::block`)
+That is about 45 bytes per instruction, or 1.5 KiB for the first example above. Handles (`ir::value`, `ir::block`)
 are typed indices, are copied freely, and stay valid while the arrays grow. Limits on instructions, blocks and code
 size are compile options, so untrusted input cannot use up a kernel's memory. A function's memory can be reused as
 soon as its code exists.

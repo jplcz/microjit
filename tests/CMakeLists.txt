@@ -20,13 +20,14 @@ foreach(variant header_only shared)
     set(target jplcz_microjit_${variant}_tests)
     add_executable(${target}
         test_arch.cpp
+        test_ir_builder.cpp
         test_ir_eval.cpp
         test_ir_profile.cpp
         test_os_backend.cpp
     )
     set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
     target_link_libraries(${target} PRIVATE jplcz_microjit_warnings GTest::gtest_main)
-    gtest_discover_tests(${target} TEST_PREFIX "${variant}.")
+    gtest_discover_tests(${target} TEST_PREFIX "${variant}." DISCOVERY_TIMEOUT 120)
 endforeach()
 target_link_libraries(jplcz_microjit_header_only_tests PRIVATE jplcz_microjit::microjit)
 target_link_libraries(jplcz_microjit_shared_tests PRIVATE jplcz_microjit::microjit-so)

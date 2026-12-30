@@ -1,0 +1,187 @@
+// SPDX-FileCopyrightText: 2026 Jarosław Pelczar
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+#pragma once
+
+/** @file builder.hpp
+ * @brief Builds functions from C++ (docs/ir-design.md, section 9).
+ *
+ * @code
+ * ir::builder build(module, module.try_add_function("add3", {{i32, i32, i32}}, {{i32}}).value());
+ * const value s = build.integer(int_op::add, build.parameter(0), build.parameter(1));
+ * build.ret({s});
+ * auto done = build.finish();   // the first thing that went wrong, if anything did
+ * @endcode
+ */
+
+#include <microjit/detail/compat.hpp>
+#include <microjit/ir/module.hpp>
+#include <microjit/ir/verifier.hpp>
+
+#include <reloco/error.hpp>
+#include <reloco/expected.hpp>
+#include <reloco/lifetime.hpp>
+#include <reloco/span.hpp>
+
+#include <cstdint>
+#include <initializer_list>
+
+namespace microjit::ir {
+
+/** @brief The values passed to a block, a call or a return: `{a, b}` or a span. */
+class RELOCO_POINTER value_list {
+public:
+  constexpr value_list() noexcept = default;
+  // NOLINTNEXTLINE(google-explicit-constructor): a parameter type, for braces at the call
+  constexpr value_list(std::initializer_list<value> values RELOCO_LIFETIMEBOUND) noexcept {
+    RELOCO_UNSAFE("begin and size of an initializer_list describe its array") {
+      values_ = reloco::span<const value>(values.begin(), values.size());
+    }
+  }
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  constexpr value_list(reloco::span<const value> values RELOCO_LIFETIMEBOUND) noexcept : values_(values) {}
+
+  [[nodiscard]] constexpr reloco::span<const value> get() const noexcept { return values_; }
+
+private:
+  reloco::span<const value> values_{};
+};
+
+/** @brief Where a memory access goes. */
+struct address {
+  region where{};
+  value base{};
+  std::int32_t offset = 0;
+  attributes flags{};
+};
+
+/** @brief Two results. */
+struct value_pair {
+  value first{};
+  value second{};
+};
+
+/**
+ * @brief Appends to one function of a module, which must outlive it.
+ *
+ * Nothing here returns an error. The first problem, a mistake or a lack of memory, is remembered; from then on nothing
+ * is appended and results are invalid handles, which may be passed on. `finish` tells.
+ */
+class RELOCO_POINTER builder {
+public:
+  builder(module &m RELOCO_LIFETIMEBOUND RELOCO_LIFETIME_CAPTURE_BY_THIS, symbol of) noexcept : m_(m) {
+    if (of.index >= m.symbols_.size() || m.symbols_[of.index].kind == symbol_kind::external) {
+      fail(reloco::error::invalid_argument, "a builder needs a function of the module");
+      return;
+    }
+    function_ = m.symbols_[of.index].body;
+  }
+
+  /** @brief A new block with its parameters. Slow blocks may also have a result. */
+  [[nodiscard]] MICROJIT_API block add_block(block_kind kind = block_kind::normal,
+                                             reloco::span<const type> parameters = {},
+                                             reloco::span<const type> results = {}) noexcept;
+  /** @brief Appends to @p b from now on. A new builder appends to the entry block. */
+  MICROJIT_API void switch_to(block b) noexcept;
+
+  [[nodiscard]] value parameter(std::uint32_t index) const noexcept { return parameter(block{0}, index); }
+  /** @brief Parameter @p index of @p b; an invalid handle if there is none. */
+  [[nodiscard]] MICROJIT_API value parameter(block b, std::uint32_t index) const noexcept;
+  /** @brief A constant of an integer type, or a pointer or float by its bits. */
+  [[nodiscard]] MICROJIT_API value constant(type t, std::uint64_t bits) noexcept;
+
+  [[nodiscard]] value integer(int_op op, value a, value b) noexcept {
+    return one(opcode::integer, type_of(a), static_cast<std::uint8_t>(op), {a, b}, type_of(a));
+  }
+  [[nodiscard]] value unary(int_unary_op op, value a) noexcept {
+    return one(opcode::unary, type_of(a), static_cast<std::uint8_t>(op), {a}, type_of(a));
+  }
+  [[nodiscard]] value icmp(int_cond cond, value a, value b) noexcept {
+    return one(opcode::icmp, type_of(a), static_cast<std::uint8_t>(cond), {a, b}, type::i1);
+  }
+  [[nodiscard]] value_pair overflow(overflow_op op, value a, value b) noexcept {
+    return two(opcode::overflow, static_cast<std::uint8_t>(op), {a, b}, type_of(a));
+  }
+  [[nodiscard]] value_pair add_carry(value a, value b, value carry) noexcept {
+    return two(opcode::add_carry, 0, {a, b, carry}, type_of(a));
+  }
+  [[nodiscard]] value_pair sub_borrow(value a, value b, value borrow) noexcept {
+    return two(opcode::sub_borrow, 0, {a, b, borrow}, type_of(a));
+  }
+  [[nodiscard]] value select(value condition, value a, value b) noexcept {
+    return one(opcode::select, type_of(a), 0, {condition, a, b}, type_of(a));
+  }
+  [[nodiscard]] value zext(type to, value a) noexcept { return one(opcode::zext, to, 0, {a}, to); }
+  [[nodiscard]] value sext(type to, value a) noexcept { return one(opcode::sext, to, 0, {a}, to); }
+  [[nodiscard]] value trunc(type to, value a) noexcept { return one(opcode::trunc, to, 0, {a}, to); }
+  [[nodiscard]] value ptradd(value pointer, value index) noexcept {
+    return one(opcode::ptradd, type_of(index), 0, {pointer, index}, type::ptr);
+  }
+  [[nodiscard]] value ptradd_s(value pointer, value index) noexcept {
+    return one(opcode::ptradd_s, type_of(index), 0, {pointer, index}, type::ptr);
+  }
+
+  [[nodiscard]] MICROJIT_API value load(type t, const address &from) noexcept;
+  /** @brief A load if @p condition holds; otherwise @p slow is entered and gives the value. */
+  [[nodiscard]] MICROJIT_API value load(type t, const address &from, value condition, block slow,
+                                        value_list arguments) noexcept;
+  MICROJIT_API void store(value stored, const address &to) noexcept;
+  MICROJIT_API void store(value stored, const address &to, value condition, block slow, value_list arguments) noexcept;
+  /** @brief @p fast if @p condition holds, else what @p slow gives. */
+  [[nodiscard]] MICROJIT_API value detour(value condition, value fast, block slow, value_list arguments) noexcept;
+
+  /** @brief A call; its results are consecutive values, of which this is the first. */
+  // NOLINTNEXTLINE(modernize-use-nodiscard): a call may be wanted for its effects
+  MICROJIT_API value call(symbol callee, value_list arguments) noexcept;
+  /** @brief Result @p index of the call that gave @p first. */
+  [[nodiscard]] static constexpr value result(value first, std::uint32_t index) noexcept {
+    return first.valid() ? value{first.index + index} : first;
+  }
+
+  /** @brief Goes on if @p condition holds, else leaves to the exit block @p leave. */
+  MICROJIT_API void guard(value condition, block leave, value_list arguments) noexcept;
+  MICROJIT_API void source(std::uint32_t position) noexcept;
+
+  MICROJIT_API void br(block to, value_list arguments = {}) noexcept;
+  MICROJIT_API void br_if(value condition, block then, value_list then_arguments, block otherwise,
+                          value_list otherwise_arguments) noexcept;
+  MICROJIT_API void ret(value_list values = {}) noexcept;
+  MICROJIT_API void tail_call(symbol callee, value_list arguments) noexcept;
+  MICROJIT_API void resume(value_list values = {}) noexcept;
+  MICROJIT_API void trap() noexcept;
+
+  /** @brief The first problem while building or, if there was none, the first one that `verify` finds. */
+  [[nodiscard]] MICROJIT_API reloco::expected<void, problem> finish() noexcept;
+
+  /** @brief The type of @p v; `i32` if it is invalid. */
+  [[nodiscard]] MICROJIT_API type type_of(value v) const noexcept;
+
+private:
+  MICROJIT_API void fail(reloco::error code, const char *RELOCO_STATIC_STR message) noexcept;
+  // An instruction is made by starting it, adding its operands and results, and ending it.
+  [[nodiscard]] MICROJIT_API instruction start(opcode op, type t, std::uint8_t sub = 0, attributes flags = {}) noexcept;
+  MICROJIT_API void word(std::uint32_t w) noexcept;
+  MICROJIT_API void words(value_list values) noexcept;
+  MICROJIT_API void target(block b, value_list arguments) noexcept;
+  /** @brief Adds a result. All operands come before the first. */
+  MICROJIT_API void gives(type t) noexcept;
+  MICROJIT_API value end(instruction in) noexcept;
+
+  [[nodiscard]] MICROJIT_API value one(opcode op, type t, std::uint8_t sub, value_list values, type result) noexcept;
+  [[nodiscard]] MICROJIT_API value_pair two(opcode op, std::uint8_t sub, value_list values, type t) noexcept;
+  [[nodiscard]] function &body() noexcept RELOCO_LIFETIMEBOUND { return m_.functions_[function_]; }
+  [[nodiscard]] const function &body() const noexcept RELOCO_LIFETIMEBOUND { return m_.functions_[function_]; }
+
+  module &m_;
+  std::uint32_t function_ = 0;
+  std::uint32_t current_ = 0;
+  bool failed_ = false;
+  problem problem_{};
+};
+
+#if MICROJIT_SHARED_PROVIDE_DEFINITIONS
+#include "builder.ipp"
+#endif
+
+} // namespace microjit::ir

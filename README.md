@@ -17,7 +17,7 @@ programs. It allocates only from an allocator you give it, throws nothing, and r
 a backend that you can write yourself.
 
 > **Status: design.** There is no code generator yet. What exists is the build, the OS backend contract, the design
-> of the IR, and its first parts: types, profiles and the integer operations.
+> of the IR, and its first parts: types, profiles, integer operations, and the module with its builder and verifier.
 
 | Document | Covers |
 |---|---|
@@ -85,7 +85,7 @@ cmake --preset gcc && cmake --build --preset gcc && ctest --preset gcc
 ```
 
 Other presets are `clang`, `cross-aarch64`, `cross-arm`, `cross-riscv64` and `cross-i686` (tests under qemu-user), and
-`tidy`, which needs `RELOCO_TIDY_PLUGIN`.
+`tidy`, which needs `RELOCO_TIDY_PLUGIN`. All code, tests included, has to pass reloco-tidy without findings.
 
 - A function that is not a template is declared `MICROJIT_API` in a `.hpp`, and its body goes into an `.ipp` next to it,
   as in reloco (`microjit/arch/arch.hpp` is an example). A new header is also added to `microjit_compile.hpp`.
@@ -93,7 +93,8 @@ Other presets are `clang`, `cross-aarch64`, `cross-arm`, `cross-riscv64` and `cr
   [safety coding standards](https://github.com/jplcz/reloco/blob/master/CODING_STANDARDS.md).
 - The build compiles each header alone as C++17, 20 and 23, runs the tests both header-only and against the shared
   library, and links everything without a C library. That last check allows only `memcpy`, `memmove`, `memset`, `memcmp`
-  and `strlen`, which a kernel has to provide.
+  and `strlen`, which a kernel has to provide, besides what reloco asks of a port and the 32-bit division helpers of
+  the Arm ABI.
 
 ## License
 

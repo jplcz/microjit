@@ -1,0 +1,368 @@
+// SPDX-FileCopyrightText: 2026 Jarosław Pelczar
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+#pragma once
+
+/** @file module.hpp
+ * @brief The IR in memory: arrays and 32-bit indices (docs/ir-design.md, section 13).
+ *
+ * A module is made with `builder.hpp` and checked with `verifier.hpp`. This header is what reads it: printers,
+ * interpreters and code generators.
+ */
+
+#include <microjit/detail/compat.hpp>
+#include <microjit/ir/eval.hpp>
+#include <microjit/ir/profile.hpp>
+#include <microjit/ir/type.hpp>
+
+#include <reloco/allocator.hpp>
+#include <reloco/error.hpp>
+#include <reloco/lifetime.hpp>
+#include <reloco/optional.hpp>
+#include <reloco/span.hpp>
+#include <reloco/string_view.hpp>
+#include <reloco/vector.hpp>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace microjit::ir {
+
+/** @brief A typed index. It is copied freely and stays valid while its module or function grows. */
+template <class Tag> struct handle {
+  static constexpr std::uint32_t none = ~std::uint32_t{0};
+  std::uint32_t index = none;
+
+  [[nodiscard]] constexpr bool valid() const noexcept { return index != none; }
+  [[nodiscard]] friend constexpr bool operator==(handle a, handle b) noexcept { return a.index == b.index; }
+  [[nodiscard]] friend constexpr bool operator!=(handle a, handle b) noexcept { return a.index != b.index; }
+};
+
+using value = handle<struct value_tag>;   ///< Of one function.
+using block = handle<struct block_tag>;   ///< Of one function.
+using region = handle<struct region_tag>; ///< Of a module.
+using symbol = handle<struct symbol_tag>; ///< A function or an external of a module.
+
+/** @brief What an instruction does. Families that share their rules are one opcode; `instruction::sub` selects. */
+enum class opcode : std::uint8_t {
+  integer,    ///< `sub`: `int_op`.
+  unary,      ///< `sub`: `int_unary_op`.
+  icmp,       ///< `sub`: `int_cond`; `of` is the type of the operands.
+  overflow,   ///< `sub`: `overflow_op`.
+  add_carry,  ///< a, b, carry.
+  sub_borrow, ///< a, b, borrow.
+  select,     ///< condition, a, b.
+  zext,       ///< `of` is the type of the result, here and in the next two.
+  sext,
+  trunc,
+  ptradd,    ///< pointer, index; the index is zero-extended.
+  ptradd_s,  ///< The same, sign-extended.
+  load,      ///< region, offset, pointer; with `has_slow` also condition, target.
+  store,     ///< region, offset, value, pointer; with `has_slow` also condition, target.
+  detour,    ///< condition, value, target.
+  call,      ///< symbol, arguments.
+  guard,     ///< condition, target.
+  source,    ///< A position of the frontend's, for what follows.
+  br,        ///< target. This and what follows end a block.
+  br_if,     ///< condition, target, target.
+  ret,       ///< values.
+  tail_call, ///< symbol, arguments.
+  resume,    ///< values.
+  trap,
+};
+
+[[nodiscard]] constexpr bool is_terminator(opcode op) noexcept { return op >= opcode::br; }
+
+/** @brief Attributes of an instruction, `instruction::flags`. */
+enum class attribute : std::uint8_t {
+  aligned = 1U << 0U,
+  little = 1U << 1U, ///< Byte order; without this and `big`, the machine's.
+  big = 1U << 2U,
+  volatile_ = 1U << 3U,
+  has_slow = 1U << 4U, ///< Set by the builder: the access has a condition and a slow block.
+};
+
+} // namespace microjit::ir
+
+template <> struct reloco::flag_set_traits<microjit::ir::attribute> {
+  static constexpr std::uint8_t all = 0x1F;
+};
+
+namespace microjit::ir {
+
+RELOCO_FLAG_SET_OPERATORS(attribute)
+
+using attributes = reloco::flag_set<attribute>;
+
+/**
+ * @brief One instruction. Its operands are a range of `function::operands`: the words that `opcode` lists, where a
+ * target is a block, the number of arguments, and the arguments.
+ */
+struct instruction {
+  opcode op = opcode::trap;
+  type of = type::i32;
+  std::uint8_t sub = 0;
+  attributes flags{};
+  std::uint32_t first_operand = 0;
+  std::uint16_t operand_count = 0;
+  std::uint16_t result_count = 0;
+  std::uint32_t first_result = 0; ///< Results are consecutive values.
+  std::uint32_t next = handle<void>::none;
+  std::uint32_t parent = 0; ///< The block.
+};
+
+enum class value_kind : std::uint8_t { constant, parameter, result };
+
+struct value_info {
+  std::uint32_t definition = 0; ///< The constant, block or instruction, by `kind`.
+  type of = type::i32;
+  value_kind kind = value_kind::constant;
+};
+
+enum class block_kind : std::uint8_t {
+  normal,
+  exit, ///< Leaves the function; may be the target of a `guard`.
+  slow, ///< Comes back with `resume`.
+};
+
+/** @brief Types of parameters and results, a range of `module::types`. */
+struct signature {
+  std::uint32_t first = 0;
+  std::uint16_t parameter_count = 0;
+  std::uint16_t result_count = 0;
+};
+
+struct block_info {
+  block_kind kind = block_kind::normal;
+  signature shape{};                 ///< Only slow blocks have results.
+  std::uint32_t first_parameter = 0; ///< Parameters are consecutive values.
+  std::uint32_t first = handle<void>::none;
+  std::uint32_t last = handle<void>::none;
+};
+
+enum class symbol_kind : std::uint8_t {
+  external,
+  internal, ///< A function that generated code calls.
+  host,     ///< A function that C++ calls.
+};
+
+/** @brief What a call may touch: one bit per region. The default is everything. */
+struct effects {
+  std::uint64_t reads = ~std::uint64_t{0};
+  std::uint64_t writes = ~std::uint64_t{0};
+};
+
+struct symbol_info {
+  std::uint32_t name = 0;
+  std::uint32_t name_size = 0;
+  symbol_kind kind = symbol_kind::external;
+  signature shape{};
+  effects touches{};
+  std::uint32_t body = 0; ///< The function, unless it is an external.
+};
+
+struct region_info {
+  std::uint32_t name = 0;
+  std::uint32_t name_size = 0;
+  bool read_only = false;
+};
+
+/** @brief What a module may grow to, so that untrusted input cannot use up the memory. */
+struct limits {
+  std::uint32_t instructions = 1U << 20U; ///< Per function; also bounds its values and constants, eightfold.
+  std::uint32_t blocks = 1U << 16U;       ///< Per function.
+  std::uint32_t symbols = 1U << 16U;
+};
+
+/** @brief The body of one function. Block 0 is the entry; its parameters are the function's. */
+class RELOCO_OWNER function {
+public:
+  explicit function(reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, symbol self) noexcept
+      : self_(self), blocks_(alloc), instructions_(alloc), values_(alloc), constants_(alloc), operands_(alloc) {}
+
+  [[nodiscard]] symbol self() const noexcept { return self_; }
+  [[nodiscard]] reloco::span<const block_info> blocks() const noexcept RELOCO_LIFETIMEBOUND { return blocks_; }
+  [[nodiscard]] reloco::span<const instruction> instructions() const noexcept RELOCO_LIFETIMEBOUND {
+    return instructions_;
+  }
+  [[nodiscard]] reloco::span<const value_info> values() const noexcept RELOCO_LIFETIMEBOUND { return values_; }
+  /** @brief The bits of the constants. */
+  [[nodiscard]] reloco::span<const std::uint64_t> constants() const noexcept RELOCO_LIFETIMEBOUND { return constants_; }
+  [[nodiscard]] reloco::span<const std::uint32_t> operands(const instruction &in) const noexcept RELOCO_LIFETIMEBOUND {
+    return reloco::span<const std::uint32_t>(operands_).subspan(in.first_operand, in.operand_count);
+  }
+
+private:
+  friend class module;
+  friend class builder;
+
+  [[nodiscard]] reloco::result<void> try_add_value(value_kind kind, type t, std::uint32_t definition) noexcept {
+    return values_.try_push_back(value_info{definition, t, kind});
+  }
+  [[nodiscard]] reloco::result<void> try_add_operand(std::uint32_t word) noexcept {
+    return operands_.try_push_back(word);
+  }
+  /** @brief The constant of type @p t with @p bits, which must fit it: an existing one, if it was added lately. */
+  [[nodiscard]] MICROJIT_API reloco::result<value> try_add_constant(type t, std::uint64_t bits) noexcept;
+  /** @brief Appends @p in to its block. */
+  [[nodiscard]] MICROJIT_API reloco::result<void> try_append(const instruction &in) noexcept;
+
+  symbol self_;
+  reloco::vector<block_info> blocks_;
+  reloco::vector<instruction> instructions_;
+  reloco::vector<value_info> values_;
+  reloco::vector<std::uint64_t> constants_;
+  reloco::vector<std::uint32_t> operands_;
+};
+
+/** @brief Regions, externals and functions that are compiled together. All memory comes from the given allocator. */
+class RELOCO_OWNER module {
+public:
+  /** @brief An empty module for @p p with the groups @p extra; `invalid_argument` if @p p does not offer them. */
+  [[nodiscard]] static reloco::result<module> try_create(reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND,
+                                                         const profile &p, group_set extra = {},
+                                                         limits most = {}) noexcept {
+    const group_set enabled = RELOCO_TRY(try_enable(p, extra));
+    return module(alloc, enabled, most);
+  }
+
+  /** @brief Adds a region, of which there can be 64. Names of regions are unique, and so are names of symbols. */
+  [[nodiscard]] MICROJIT_API reloco::result<region> try_add_region(reloco::string_view name,
+                                                                   bool read_only = false) noexcept;
+  /** @brief Declares a host function. */
+  [[nodiscard]] MICROJIT_API reloco::result<symbol> try_add_external(reloco::string_view name,
+                                                                     reloco::span<const type> parameters,
+                                                                     reloco::span<const type> results,
+                                                                     effects touches = {}) noexcept;
+  /** @brief Adds a function with an empty entry block, to be filled by a `builder`. */
+  [[nodiscard]] MICROJIT_API reloco::result<symbol> try_add_function(reloco::string_view name,
+                                                                     reloco::span<const type> parameters,
+                                                                     reloco::span<const type> results,
+                                                                     symbol_kind kind = symbol_kind::internal) noexcept;
+
+  [[nodiscard]] group_set groups() const noexcept { return groups_; }
+  [[nodiscard]] reloco::span<const region_info> regions() const noexcept RELOCO_LIFETIMEBOUND { return regions_; }
+  [[nodiscard]] reloco::span<const symbol_info> symbols() const noexcept RELOCO_LIFETIMEBOUND { return symbols_; }
+  [[nodiscard]] reloco::span<const function> functions() const noexcept RELOCO_LIFETIMEBOUND { return functions_; }
+
+  [[nodiscard]] reloco::span<const type> parameters(signature s) const noexcept RELOCO_LIFETIMEBOUND {
+    return reloco::span<const type>(types_).subspan(s.first, s.parameter_count);
+  }
+  [[nodiscard]] reloco::span<const type> results(signature s) const noexcept RELOCO_LIFETIMEBOUND {
+    return reloco::span<const type>(types_).subspan(std::size_t{s.first} + s.parameter_count, s.result_count);
+  }
+  [[nodiscard]] reloco::string_view name(const symbol_info &s) const noexcept RELOCO_LIFETIMEBOUND {
+    return reloco::string_view(names_.data(), names_.size()).substr(s.name, s.name_size);
+  }
+  [[nodiscard]] reloco::string_view name(const region_info &r) const noexcept RELOCO_LIFETIMEBOUND {
+    return reloco::string_view(names_.data(), names_.size()).substr(r.name, r.name_size);
+  }
+  [[nodiscard]] MICROJIT_API reloco::optional<symbol> find(reloco::string_view wanted) const noexcept;
+
+private:
+  friend class builder;
+
+  explicit module(reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, group_set groups, limits most) noexcept
+      : alloc_(alloc), groups_(groups), most_(most), names_(alloc), types_(alloc), regions_(alloc), symbols_(alloc),
+        functions_(alloc) {}
+
+  [[nodiscard]] MICROJIT_API reloco::result<signature> try_add_signature(reloco::span<const type> parameters,
+                                                                         reloco::span<const type> results) noexcept;
+  [[nodiscard]] MICROJIT_API reloco::result<symbol> try_add_symbol(reloco::string_view name, symbol_info info) noexcept;
+  [[nodiscard]] MICROJIT_API reloco::result<block> try_add_block(std::uint32_t body, block_kind kind,
+                                                                 signature shape) noexcept;
+
+  reloco::allocator_ref alloc_;
+  group_set groups_;
+  limits most_;
+  reloco::vector<char> names_;
+  reloco::vector<type> types_;
+  reloco::vector<region_info> regions_;
+  reloco::vector<symbol_info> symbols_;
+  reloco::vector<function> functions_;
+};
+
+namespace detail {
+
+/** @brief Goes through the operands of one instruction in order. */
+template <class OnValue, class OnTarget> class RELOCO_POINTER operand_walker {
+public:
+  operand_walker(reloco::span<const std::uint32_t> words RELOCO_LIFETIMEBOUND, OnValue &on_value RELOCO_LIFETIMEBOUND,
+                 OnTarget &on_target RELOCO_LIFETIMEBOUND) noexcept
+      : words_(words), on_value_(on_value), on_target_(on_target) {}
+
+  void skip(std::size_t count) noexcept { at_ += count; }
+  void values(std::size_t count) noexcept {
+    for (; count > 0U; --count) {
+      on_value_(value{words_[at_++]});
+    }
+  }
+  void rest() noexcept { values(words_.size() - at_); }
+  void target() noexcept {
+    const block to{words_[at_++]};
+    const std::uint32_t count = words_[at_++];
+    on_target_(to, count);
+    values(count);
+  }
+
+private:
+  reloco::span<const std::uint32_t> words_;
+  OnValue &on_value_;
+  OnTarget &on_target_;
+  std::size_t at_ = 0;
+};
+
+} // namespace detail
+
+/**
+ * @brief Calls @p on_value with each value that @p in uses, and @p on_target with each block it may go to and the
+ * number of arguments passed. The operands must have the form that `opcode` gives, as those from a `builder` do.
+ */
+template <class OnValue, class OnTarget>
+void visit_operands(const function &f, const instruction &in, OnValue &&on_value, OnTarget &&on_target) noexcept {
+  detail::operand_walker walk(f.operands(in), on_value, on_target);
+  switch (in.op) {
+  case opcode::load:
+  case opcode::store:
+    walk.skip(2);
+    walk.values(in.op == opcode::load ? 1U : 2U);
+    if (in.flags.contains(attribute::has_slow)) {
+      walk.values(1);
+      walk.target();
+    }
+    return;
+  case opcode::detour:
+    walk.values(2);
+    walk.target();
+    return;
+  case opcode::guard:
+    walk.values(1);
+    walk.target();
+    return;
+  case opcode::br:
+    walk.target();
+    return;
+  case opcode::br_if:
+    walk.values(1);
+    walk.target();
+    walk.target();
+    return;
+  case opcode::source:
+    return;
+  case opcode::call:
+  case opcode::tail_call:
+    walk.skip(1);
+    walk.rest();
+    return;
+  default:
+    walk.rest();
+    return;
+  }
+}
+
+#if MICROJIT_SHARED_PROVIDE_DEFINITIONS
+#include "module.ipp"
+#endif
+
+} // namespace microjit::ir
