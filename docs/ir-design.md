@@ -168,7 +168,7 @@ one machine for another.
 | `f32` `f64` | IEEE 754 binary32 and binary64 |
 | `ptr` | An address of the machine the code runs on: 32 or 64 bits |
 
-- All integer types can be used in all integer operations. A 32-bit target does `i64` with register pairs and helpers.
+- All integer types can be used in all integer operations. For 32-bit targets, `ir/lower_long.hpp` replaces `i64` by pairs of `i32`.
 - `ptr` is opaque, as in modern LLVM. A **guest** address is an integer, never a `ptr`; mixing the two is a type error.
 - `i64`, `f32` and `f64` can only be used in a module whose profile has them (section 3).
 - 128-bit vectors (`v128`, with the lane type in the operation: `add.i32x4`) are planned for guests with a vector unit.
@@ -354,7 +354,7 @@ to the size of `ptr`; `ptradd_s` sign-extends it.
 |---|---|
 | `aligned` | A promise that the address is a multiple of the size. Without it any address works, more slowly on some targets |
 | `le` `be` | Byte order of the memory. The default is the machine's own; a recompiler states the guest's |
-| `volatile` | Performed exactly once, as written, in order with other volatile accesses: device registers |
+| `volatile` | Performed exactly once, as written, in order with other volatile accesses: device registers. On 32-bit targets, an `i64` takes two accesses, that at the lower address first |
 
 **Regions** say what cannot overlap. The module declares them (`region @ctx`), and two accesses in different regions
 never touch the same bytes. So a store to guest memory does not force the guest registers to be read again, which no
@@ -764,6 +764,10 @@ and no register. A target describes what its instructions can do; on x86-64 that
 loads and stores, sums with a shifted operand, comparing for whatever has a condition, and comparing with memory. So a
 frontend should write addresses as `shl` by a constant and `ptradd` in the block of the access, and comparisons in the
 block of the branch. A load is only done later if nothing in between may write to memory.
+
+For targets with 32-bit registers, `ir/lower_long.hpp` first replaces each `i64` by two `i32`, with `add_carry` and
+`sub_borrow` between the halves. Division becomes a call of a function in the IR that is added to the module, so there
+is nothing to link. Everything after that only sees values that fit a register.
 
 Registers are then assigned in one pass over the function. If it is free, a value gets the register of the block
 parameter it is passed to, or the one in which it arrives or a call takes it, which saves moves.

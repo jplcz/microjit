@@ -13,6 +13,7 @@
 - `ir/optimizer.hpp`: an optimizer for any target. It folds constants, shares results, forwards loads and stores by
   region, and removes dead code, stores, branches and block parameters. It moves what does not change out of loops, and
   keeps cells of regions that are declared `private` in values while a loop runs.
+- `ir/lower_long.hpp`: replaces `i64` by pairs of `i32`, for targets with 32-bit registers.
 - `codegen/x86_64.hpp`: the code generator for x86-64, with the register allocation in `codegen/allocation.hpp`, which
   avoids moves for arguments, calls and loops.
 - `codegen/selection.hpp`: finds the operations that the instruction using them can do as well, for any target. On

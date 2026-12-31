@@ -26,6 +26,7 @@ foreach(variant header_only shared)
         test_ir_builder.cpp
         test_ir_eval.cpp
         test_ir_interpreter.cpp
+        test_ir_lower_long.cpp
         test_ir_optimizer.cpp
         test_ir_profile.cpp
         test_ir_text.cpp

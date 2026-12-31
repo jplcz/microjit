@@ -32,6 +32,7 @@ namespace microjit::ir {
 namespace detail {
 class function_optimizer;
 class loop_optimizer;
+class long_lowering;
 } // namespace detail
 
 /** @brief A typed index. It is copied freely and stays valid while its module or function grows. */
@@ -263,6 +264,7 @@ public:
   [[nodiscard]] const profile &written_for() const noexcept RELOCO_LIFETIMEBOUND { return profile_; }
   [[nodiscard]] reloco::allocator_ref allocator() const noexcept { return alloc_; }
   [[nodiscard]] group_set groups() const noexcept { return groups_; }
+  [[nodiscard]] const limits &most() const noexcept RELOCO_LIFETIMEBOUND { return most_; }
   [[nodiscard]] reloco::span<const region_info> regions() const noexcept RELOCO_LIFETIMEBOUND { return regions_; }
   [[nodiscard]] reloco::span<const symbol_info> symbols() const noexcept RELOCO_LIFETIMEBOUND { return symbols_; }
   [[nodiscard]] reloco::span<const function> functions() const noexcept RELOCO_LIFETIMEBOUND { return functions_; }
@@ -285,6 +287,7 @@ private:
   friend class builder;
   friend class detail::function_optimizer;
   friend class detail::loop_optimizer;
+  friend class detail::long_lowering;
 
   explicit module(reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, const profile &p, group_set groups,
                   limits most) noexcept

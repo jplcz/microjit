@@ -25,6 +25,7 @@
 #include <microjit/ir/builder.hpp>
 #include <microjit/ir/eval.hpp>
 #include <microjit/ir/interpreter.hpp>
+#include <microjit/ir/lower_long.hpp>
 #include <microjit/ir/module.hpp>
 #include <microjit/ir/optimizer.hpp>
 #include <microjit/ir/profile.hpp>
