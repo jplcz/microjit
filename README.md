@@ -19,7 +19,7 @@ a backend that you can write yourself.
 > **Status: early.** IR can be built from C++ or read from text, checked, interpreted, optimized, and compiled for
 > x86-64 with the System V calling convention, for AArch64, for RISC-V with 64 and 32 bits, and for Cortex-M from
 > Armv7-M on. All but the code for x86-64 has only run in an emulator so far. There are backends for Linux programs and
-> for firmware. Other architectures, floating point and atomics are still missing.
+> for firmware. Other architectures and floating point are still missing.
 
 | Document | Covers |
 |---|---|

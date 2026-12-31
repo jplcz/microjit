@@ -30,6 +30,10 @@ inline constexpr reg work = reg::x16;
 inline constexpr reg work_2 = reg::x17;
 inline constexpr reg work_3 = reg::x15;
 
+// In a function with loops for atomic accesses, these are not either. Nothing else uses them.
+inline constexpr reg loop_work = reg::x14;
+inline constexpr reg loop_work_2 = reg::x13;
+
 inline constexpr std::uint32_t passed_in_registers = 8;
 inline constexpr reloco::array<std::uint8_t, passed_in_registers> argument_numbers{{0, 1, 2, 3, 4, 5, 6, 7}};
 inline constexpr register_file homes{0x00007FFFU, 0x1FF80000U, argument_numbers}; ///< x0 to x14, and x19 to x28.
@@ -943,6 +947,173 @@ private:
     }
   }
 
+  // --- Atomics ---
+
+  [[nodiscard]] register_file registers() const noexcept {
+    constexpr std::uint32_t taken = 1U << static_cast<unsigned>(loop_work) | 1U << static_cast<unsigned>(loop_work_2);
+    return registers_without(taken, [&](const ir::instruction &in) {
+      return in.op == opcode::atomic_cmpxchg || (in.op == opcode::atomic_rmw && !options_.lse);
+    });
+  }
+
+  void atomic(const ir::instruction &in) noexcept {
+    const std::uint32_t pointer_at = ir::pointer_operand(in.op);
+    const bool has_slow = in.flags.contains(ir::attribute::has_slow);
+    label back{};
+    if (has_slow) {
+      const truth fast = condition(word(in, pointer_at + 1U));
+      back = detour_unless(fast, pointer_at + 2U);
+    }
+    switch (in.op) {
+    case opcode::atomic_load:
+      atomic_load(in);
+      break;
+    case opcode::atomic_store:
+      atomic_store(in);
+      break;
+    case opcode::atomic_rmw:
+      atomic_change(in);
+      break;
+    default:
+      atomic_exchange(in);
+      break;
+    }
+    if (has_slow) {
+      e_.bind(back);
+    }
+  }
+
+  void fence(ir::memory_order order) noexcept { e_.barrier(order == ir::memory_order::acquire); }
+
+  /** @brief A register with the address of the memory. May change `work` and `work_2`. */
+  [[nodiscard]] reg atomic_place(const ir::instruction &in) noexcept {
+    const auto offset = static_cast<std::int32_t>(word(in, 1));
+    const reg base = in_some_register(operand(in, ir::pointer_operand(in.op)), work);
+    if (offset == 0) {
+      return base;
+    }
+    sum(sum_op::add, width::w64, work, base, number(static_cast<std::uint64_t>(std::int64_t{offset})), work_2);
+    return work;
+  }
+  void atomic_load(const ir::instruction &in) noexcept {
+    const place to = result(in);
+    const reg x = last_register(to);
+    if (ir::acquires(ir::order_of(in))) {
+      const reg from = atomic_place(in);
+      e_.load_acquire(access_of(in.of), x, from);
+    } else {
+      transfer(access_of(in.of), false, x, word(in, 2), static_cast<std::int32_t>(word(in, 1)));
+    }
+    copy(to, in_register(x));
+  }
+  void atomic_store(const ir::instruction &in) noexcept {
+    const reg x = or_zero(operand(in, 2), work_3);
+    if (ir::releases(ir::order_of(in))) {
+      const reg to = atomic_place(in);
+      e_.store_release(access_of(in.of), x, to);
+    } else {
+      transfer(access_of(in.of), true, x, word(in, 3), static_cast<std::int32_t>(word(in, 1)));
+    }
+  }
+
+  void atomic_change(const ir::instruction &in) noexcept {
+    const ir::atomic_op op = ir::atomic_op_of(in);
+    const ir::memory_order order = ir::order_of(in);
+    const access how = access_of(in.of);
+    const reg at = atomic_place(in);
+    if (options_.lse) {
+      reg by = or_zero(operand(in, 2), work_2);
+      if (op == ir::atomic_op::and_) {
+        e_.logic(logic_op::orn, width_of(in.of), work_2, reg::zr, by);
+        by = work_2;
+      }
+      const place to = result(in);
+      const reg x = last_register(to);
+      e_.atomic(name_of(op), how, ir::acquires(order), ir::releases(order), by, x, at);
+      copy(to, in_register(x));
+      return;
+    }
+    const bool is_signed = op == ir::atomic_op::smin || op == ir::atomic_op::smax;
+    const reg by = with_sign_if(is_signed, in.of, operand(in, 2), work_2);
+    const label again = e_.new_label();
+    e_.bind(again);
+    e_.load_exclusive(how, ir::acquires(order), work_3, at);
+    const reg changed = change(in, by);
+    e_.store_exclusive(how, ir::releases(order), loop_work, changed, at);
+    e_.jump_if_not_zero(width::w32, loop_work, again);
+    copy(result(in), in_register(work_3));
+  }
+  /** @brief A register with what to store for `work_3`, which was loaded. */
+  [[nodiscard]] reg change(const ir::instruction &in, reg by) noexcept {
+    const width w = width_of(in.of);
+    const ir::atomic_op op = ir::atomic_op_of(in);
+    switch (op) {
+    case ir::atomic_op::xchg:
+      return by;
+    case ir::atomic_op::add:
+      e_.sum(sum_op::add, w, loop_work_2, work_3, by);
+      return loop_work_2;
+    case ir::atomic_op::and_:
+      e_.logic(logic_op::and_, w, loop_work_2, work_3, by);
+      return loop_work_2;
+    case ir::atomic_op::or_:
+      e_.logic(logic_op::orr, w, loop_work_2, work_3, by);
+      return loop_work_2;
+    case ir::atomic_op::xor_:
+      e_.logic(logic_op::eor, w, loop_work_2, work_3, by);
+      return loop_work_2;
+    default:
+      break;
+    }
+    const bool is_signed = op == ir::atomic_op::smin || op == ir::atomic_op::smax;
+    reg old = work_3;
+    if (is_signed && bits_of(in.of) < 32U) {
+      e_.extract(true, width::w32, loop_work, old, 0, bits_of(in.of));
+      old = loop_work;
+    }
+    const cond stays = op == ir::atomic_op::umin   ? cond::below_equal
+                       : op == ir::atomic_op::umax ? cond::above_equal
+                       : op == ir::atomic_op::smin ? cond::less_equal
+                                                   : cond::greater_equal;
+    e_.compare(w, old, by);
+    e_.select(select_op::select, w, loop_work_2, old, by, stays);
+    return loop_work_2;
+  }
+  [[nodiscard]] static constexpr arch::aarch64::atomic_op name_of(ir::atomic_op op) noexcept {
+    using arch::aarch64::atomic_op;
+    constexpr reloco::array<atomic_op, 9> names{{atomic_op::add, atomic_op::clear, atomic_op::set, atomic_op::eor,
+                                                 atomic_op::swap, atomic_op::umin, atomic_op::umax, atomic_op::smin,
+                                                 atomic_op::smax}};
+    return names[static_cast<std::size_t>(op)];
+  }
+
+  void atomic_exchange(const ir::instruction &in) noexcept {
+    const access how = access_of(in.of);
+    const width w = width_of(in.of);
+    const bool acquires = ir::acquires(ir::order_of(in));
+    const bool releases = ir::releases(ir::order_of(in));
+    const reg at = atomic_place(in);
+    const reg expected = or_zero(operand(in, 2), work_2);
+    const reg wanted = or_zero(operand(in, 3), loop_work_2);
+    if (options_.lse) {
+      e_.move(width::w64, work_3, expected);
+      e_.compare_exchange(how, acquires, releases, work_3, wanted, at);
+      e_.compare(w, work_3, expected);
+    } else {
+      const label again = e_.new_label();
+      const label done = e_.new_label();
+      e_.bind(again);
+      e_.load_exclusive(how, acquires, work_3, at);
+      e_.compare(w, work_3, expected);
+      e_.jump_if(cond::not_equal, done);
+      e_.store_exclusive(how, releases, loop_work, wanted, at);
+      e_.jump_if_not_zero(width::w32, loop_work, again);
+      e_.bind(done);
+    }
+    copy(result(in), in_register(work_3));
+    set_flag(in, cond::equal);
+  }
+
   // --- What generator_base asks for ---
 
   void jump_if(truth t, label l) noexcept {
@@ -1140,6 +1311,13 @@ private:
     case opcode::ptradd:
     case opcode::ptradd_s:
       return pointer(in);
+    case opcode::atomic_load:
+    case opcode::atomic_store:
+    case opcode::atomic_rmw:
+    case opcode::atomic_cmpxchg:
+      return atomic(in);
+    case opcode::fence:
+      return fence(ir::order_of(in));
     case opcode::load:
     case opcode::store:
       return memory_access(in);

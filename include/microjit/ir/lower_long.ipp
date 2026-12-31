@@ -369,6 +369,10 @@ public:
     if (failed_) {
       return reloco::unexpected(no_memory());
     }
+    if (refused_) {
+      return reloco::unexpected(problem{reloco::error::unsupported_operation,
+                                        "an atomic access of i64 needs a target with 64 bits", refused_in_, none});
+    }
     return b_.finish();
   }
 
@@ -382,6 +386,14 @@ private:
 
   void check(const reloco::result<void> &r) noexcept { failed_ = failed_ || !r; }
 
+  [[nodiscard]] static bool holds_long(reloco::span<const type> all) noexcept {
+    for (const type t : all) {
+      if (t == type::i64) {
+        return true;
+      }
+    }
+    return false;
+  }
   /** @brief A slow block that gives an `i64` is only written where it is used. */
   [[nodiscard]] bool add_blocks() noexcept {
     for (std::uint32_t i = 0; i < f_.blocks().size(); ++i) {
@@ -390,7 +402,7 @@ private:
       if (i > 0U) {
         reloco::vector<type> parameters(alloc_);
         const reloco::span<const type> results = from_.results(info.shape);
-        if (info.kind == block_kind::slow && !results.empty() && results[0] == type::i64) {
+        if (info.kind == block_kind::slow && holds_long(results)) {
           made = block{};
         } else {
           for (const type t : from_.parameters(info.shape)) {
@@ -528,6 +540,13 @@ private:
       return load(in, all);
     case opcode::store:
       return store(in, all);
+    case opcode::atomic_load:
+    case opcode::atomic_store:
+    case opcode::atomic_rmw:
+    case opcode::atomic_cmpxchg:
+      return atomic(in, all);
+    case opcode::fence:
+      return b_.fence(order_of(in));
     case opcode::detour:
       return detour(in, all);
     case opcode::ptrtoint: {
@@ -808,6 +827,60 @@ private:
     }
   }
 
+  /** @brief Two halves cannot be accessed at once, so there is nothing for an `i64`. */
+  void atomic(const instruction &in, words all) noexcept {
+    if (in.of == type::i64) {
+      refused_ = true;
+      refused_in_ = in.parent;
+      return;
+    }
+    const std::uint32_t pointer = pointer_operand(in.op);
+    address at;
+    at.where = region{all[0]};
+    at.offset = static_cast<std::int32_t>(all[1]);
+    at.base = low(all[pointer]);
+    const value a = low(all[pointer > 2U ? 2U : pointer]);
+    const value b = low(all[pointer > 3U ? 3U : pointer]);
+    const memory_order order = order_of(in);
+    value first;
+    value second;
+    if (!in.flags.contains(attribute::has_slow)) {
+      if (in.op == opcode::atomic_load) {
+        first = b_.atomic_load(in.of, at, order);
+      } else if (in.op == opcode::atomic_store) {
+        b_.atomic_store(a, at, order);
+      } else if (in.op == opcode::atomic_rmw) {
+        first = b_.atomic_rmw(atomic_op_of(in), a, at, order);
+      } else {
+        const value_pair both = b_.atomic_cmpxchg(a, b, at, order);
+        first = both.first;
+        second = both.second;
+      }
+    } else {
+      const value fast = low(all[pointer + 1U]);
+      const block slow = blocks_[all[pointer + 2U]];
+      collect(arguments(all, pointer + 2U));
+      const reloco::span<const value> given(list_);
+      if (in.op == opcode::atomic_load) {
+        first = b_.atomic_load(in.of, at, order, fast, slow, given);
+      } else if (in.op == opcode::atomic_store) {
+        b_.atomic_store(a, at, order, fast, slow, given);
+      } else if (in.op == opcode::atomic_rmw) {
+        first = b_.atomic_rmw(atomic_op_of(in), a, at, order, fast, slow, given);
+      } else {
+        const value_pair both = b_.atomic_cmpxchg(a, b, at, order, fast, slow, given);
+        first = both.first;
+        second = both.second;
+      }
+    }
+    if (in.result_count > 0U) {
+      set(in, 0, {first, value{}});
+    }
+    if (in.result_count > 1U) {
+      set(in, 1, {second, value{}});
+    }
+  }
+
   void detour(const instruction &in, words all) noexcept {
     const value condition = low(all[0]);
     const halves fast = get(all[1]);
@@ -923,6 +996,8 @@ private:
   block resume_to_{};                ///< Where the slow block that is being copied comes back to.
   std::uint32_t source_ = none;      ///< The position in effect.
   bool big_endian_ = false;
+  bool refused_ = false;            ///< There is something that this cannot do.
+  std::uint32_t refused_in_ = none; ///< The block where that is.
   bool failed_ = false;
 };
 

@@ -326,4 +326,67 @@ TEST_F(X86Encoder, RefusesUnboundLabel) {
   EXPECT_EQ(done.error(), reloco::error::invalid_argument);
 }
 
+TEST_F(X86Encoder, Atomics) {
+  {
+    encoder e = fresh();
+    e.exchange(width::w8, memory{reg::rcx, 8}, reg::rsi);
+    EXPECT_EQ(hex(e), "40867108") << "xchg byte ptr [rcx + 8], sil";
+  }
+  {
+    encoder e = fresh();
+    e.exchange(width::w16, memory{reg::rcx, 8}, reg::rdx);
+    EXPECT_EQ(hex(e), "66875108") << "xchg word ptr [rcx + 8], dx";
+  }
+  {
+    encoder e = fresh();
+    e.exchange(width::w32, memory{reg::rcx, 8}, reg::r9);
+    EXPECT_EQ(hex(e), "44874908") << "xchg dword ptr [rcx + 8], r9d";
+  }
+  {
+    encoder e = fresh();
+    e.exchange(width::w64, memory{reg::rcx, 8}, reg::rdx);
+    EXPECT_EQ(hex(e), "48875108") << "xchg qword ptr [rcx + 8], rdx";
+  }
+  {
+    encoder e = fresh();
+    e.exchange_add(width::w8, memory{reg::rcx, 8}, reg::rdx);
+    EXPECT_EQ(hex(e), "0fc05108") << "xadd byte ptr [rcx + 8], dl";
+  }
+  {
+    encoder e = fresh();
+    e.exchange_add(width::w64, memory{reg::rcx, 8}, reg::r8);
+    EXPECT_EQ(hex(e), "4c0fc14108") << "xadd qword ptr [rcx + 8], r8";
+  }
+  {
+    encoder e = fresh();
+    e.compare_exchange(width::w8, memory{reg::rcx, 8}, reg::rdi);
+    EXPECT_EQ(hex(e), "400fb07908") << "cmpxchg byte ptr [rcx + 8], dil";
+  }
+  {
+    encoder e = fresh();
+    e.compare_exchange(width::w16, memory{reg::rcx, 8}, reg::rdx);
+    EXPECT_EQ(hex(e), "660fb15108") << "cmpxchg word ptr [rcx + 8], dx";
+  }
+  {
+    encoder e = fresh();
+    e.compare_exchange(width::w32, memory{reg::rcx, 8}, reg::rdx);
+    EXPECT_EQ(hex(e), "0fb15108") << "cmpxchg dword ptr [rcx + 8], edx";
+  }
+  {
+    encoder e = fresh();
+    e.compare_exchange(width::w64, memory{reg::rcx, 8}, reg::r15);
+    EXPECT_EQ(hex(e), "4c0fb17908") << "cmpxchg qword ptr [rcx + 8], r15";
+  }
+  {
+    encoder e = fresh();
+    e.lock();
+    EXPECT_EQ(hex(e), "f0") << "lock";
+  }
+  {
+    encoder e = fresh();
+    e.fence();
+    EXPECT_EQ(hex(e), "0faef0") << "mfence";
+  }
+}
+
 } // namespace

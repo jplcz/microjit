@@ -17,12 +17,44 @@ inline constexpr reloco::array<reloco::string_view, 10> cond_names{
     {"eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge"}};
 inline constexpr reloco::array<reloco::string_view, 4> overflow_names{
     {"sadd_overflow", "ssub_overflow", "smul_overflow", "umul_overflow"}};
-inline constexpr reloco::array<reloco::string_view, 29> opcode_names{
-    {"",           "",     "icmp",  "",         "add_carry", "sub_borrow",    "select",
-     "zext",       "sext", "trunc", "ptrtoint", "inttoptr",  "ptradd",        "ptradd_s",
-     "stack_slot", "load", "store", "detour",   "call",      "call_indirect", "guard",
-     "src",        "br",   "br_if", "switch",   "ret",       "tail_call",     "tail_call_indirect",
-     "resume"}};
+inline constexpr reloco::array<reloco::string_view, 34> opcode_names{{"",
+                                                                      "",
+                                                                      "icmp",
+                                                                      "",
+                                                                      "add_carry",
+                                                                      "sub_borrow",
+                                                                      "select",
+                                                                      "zext",
+                                                                      "sext",
+                                                                      "trunc",
+                                                                      "ptrtoint",
+                                                                      "inttoptr",
+                                                                      "ptradd",
+                                                                      "ptradd_s",
+                                                                      "stack_slot",
+                                                                      "load",
+                                                                      "store",
+                                                                      "detour",
+                                                                      "atomic_load",
+                                                                      "atomic_store",
+                                                                      "atomic_rmw",
+                                                                      "atomic_cmpxchg",
+                                                                      "fence",
+                                                                      "call",
+                                                                      "call_indirect",
+                                                                      "guard",
+                                                                      "src",
+                                                                      "br",
+                                                                      "br_if",
+                                                                      "switch",
+                                                                      "ret",
+                                                                      "tail_call",
+                                                                      "tail_call_indirect",
+                                                                      "resume"}};
+inline constexpr reloco::array<reloco::string_view, 9> atomic_names{
+    {"add", "and", "or", "xor", "xchg", "umin", "umax", "smin", "smax"}};
+inline constexpr reloco::array<reloco::string_view, 5> order_names{
+    {"relaxed", "acquire", "release", "acq_rel", "seq_cst"}};
 inline constexpr reloco::array<type, 8> all_types{
     {type::i1, type::i8, type::i16, type::i32, type::i64, type::f32, type::f64, type::ptr}};
 inline constexpr reloco::array<group, 8> all_groups{{group::base, group::long_, group::atomic, group::atomic_long,
@@ -65,8 +97,7 @@ template <std::size_t N>
 
 /** @brief The operation is written with the type: `add.i32`. */
 [[nodiscard]] constexpr bool has_type_suffix(opcode op) noexcept {
-  return op <= opcode::ptrtoint || op == opcode::load || op == opcode::store || op == opcode::detour ||
-         op == opcode::switch_;
+  return op <= opcode::ptrtoint || is_access(op) || op == opcode::detour || op == opcode::switch_;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -254,7 +285,7 @@ private:
     out_.write(m_.name(m_.regions()[words[0]]));
     out_.write(", ");
     std::size_t at = 2;
-    if (in.op == opcode::store) {
+    while (at < pointer_operand(in.op)) {
       operand(words[at++]);
       out_.write(", ");
     }
@@ -264,6 +295,10 @@ private:
       const bool negative = (offset >> 31U) != 0U;
       out_.write(negative ? " + -" : " + ");
       print_number(out_, negative ? std::uint32_t{0} - offset : offset);
+    }
+    if (is_atomic(in.op)) {
+      out_.write(", ");
+      out_.write(order_names[in.sub >> 4U]);
     }
     out_.write(in.flags.contains(attribute::aligned) ? ", aligned" : "");
     out_.write(in.flags.contains(attribute::little) ? ", le" : "");
@@ -286,6 +321,14 @@ private:
     if (in.op == opcode::icmp) {
       out_.write(".");
       out_.write(cond_names[in.sub]);
+    }
+    if (in.op == opcode::atomic_rmw) {
+      out_.write(".");
+      out_.write(atomic_names[in.sub & 0xFU]);
+    }
+    if (in.op == opcode::fence) {
+      out_.write(" ");
+      out_.write(order_names[in.sub >> 4U]);
     }
     if (has_type_suffix(in.op)) {
       out_.write(".");
@@ -320,6 +363,10 @@ private:
       return;
     case opcode::load:
     case opcode::store:
+    case opcode::atomic_load:
+    case opcode::atomic_store:
+    case opcode::atomic_rmw:
+    case opcode::atomic_cmpxchg:
       access(in, words);
       return;
     case opcode::detour:
@@ -1169,6 +1216,13 @@ private:
       static_cast<void>(build_.icmp(static_cast<int_cond>(cond.value()), a, b));
       return true;
     }
+    if (op.name == "atomic_rmw") {
+      const reloco::optional<std::uint8_t> which = index_of(atomic_names, op.word);
+      if (which) {
+        atomic(opcode::atomic_rmw, static_cast<atomic_op>(which.value()), t);
+      }
+      return which.has_value();
+    }
     return op.word.empty() && (arithmetic(op.name, t) || conversion(op.name, t) || other_typed(op.name, t));
   }
 
@@ -1220,6 +1274,12 @@ private:
       access(name == "load" ? access_kind::load : access_kind::store, t);
       return true;
     }
+    for (const opcode op : {opcode::atomic_load, opcode::atomic_store, opcode::atomic_cmpxchg}) {
+      if (name == opcode_names[static_cast<std::size_t>(op)]) {
+        atomic(op, atomic_op::add, t);
+        return true;
+      }
+    }
     if (name == "switch") {
       many_ways(t);
       return true;
@@ -1241,6 +1301,80 @@ private:
     return true;
   }
 
+  void pointer(address &to) noexcept {
+    to.base = operand(type::ptr);
+    if (in_.skip_operator("+")) {
+      to.offset = static_cast<std::int32_t>(static_cast<std::uint32_t>(in_.number(32)));
+    }
+  }
+  /** @brief What follows the condition of an access: the slow block. */
+  [[nodiscard]] block otherwise() noexcept {
+    in_.comma();
+    if (!in_.skip_word("else")) {
+      in_.fail_here("expected 'else'");
+    }
+    return target();
+  }
+
+  [[nodiscard]] memory_order order() noexcept {
+    for (std::size_t i = 0; i < order_names.size(); ++i) {
+      if (in_.skip_word(order_names[i])) {
+        return static_cast<memory_order>(i);
+      }
+    }
+    in_.fail_here("expected relaxed, acquire, release, acq_rel or seq_cst");
+    return memory_order::seq_cst;
+  }
+
+  void atomic(opcode op, atomic_op change, type t) noexcept {
+    address at;
+    at.where = read_region(in_, build_.owner());
+    in_.comma();
+    reloco::array<value, 2> given{};
+    for (std::size_t k = 2; k < pointer_operand(op); ++k) {
+      given[k - 2U] = operand(t);
+      in_.comma();
+    }
+    pointer(at);
+    in_.comma();
+    const memory_order o = order();
+    value condition;
+    block slow;
+    if (in_.ok() && in_.skip_mark(",")) {
+      if (!in_.skip_word("when")) {
+        in_.fail_here("expected 'when'");
+      }
+      condition = operand(type::i1);
+      slow = otherwise();
+    }
+    if (!in_.ok()) {
+      return;
+    }
+    if (slow.valid()) {
+      atomic_with_slow(op, change, t, at, o, given, condition, slow);
+    } else if (op == opcode::atomic_load) {
+      static_cast<void>(build_.atomic_load(t, at, o));
+    } else if (op == opcode::atomic_store) {
+      build_.atomic_store(given[0], at, o);
+    } else if (op == opcode::atomic_rmw) {
+      build_.atomic_rmw(change, given[0], at, o);
+    } else {
+      build_.atomic_cmpxchg(given[0], given[1], at, o);
+    }
+  }
+  void atomic_with_slow(opcode op, atomic_op change, type t, const address &at, memory_order o,
+                        const reloco::array<value, 2> &given, value condition, block slow) noexcept {
+    if (op == opcode::atomic_load) {
+      static_cast<void>(build_.atomic_load(t, at, o, condition, slow, span_of(list_)));
+    } else if (op == opcode::atomic_store) {
+      build_.atomic_store(given[0], at, o, condition, slow, span_of(list_));
+    } else if (op == opcode::atomic_rmw) {
+      build_.atomic_rmw(change, given[0], at, o, condition, slow, span_of(list_));
+    } else {
+      build_.atomic_cmpxchg(given[0], given[1], at, o, condition, slow, span_of(list_));
+    }
+  }
+
   void access(access_kind kind, type t) noexcept {
     address to;
     to.where = read_region(in_, build_.owner());
@@ -1250,20 +1384,13 @@ private:
       stored = operand(t);
       in_.comma();
     }
-    to.base = operand(type::ptr);
-    if (in_.skip_operator("+")) {
-      to.offset = static_cast<std::int32_t>(static_cast<std::uint32_t>(in_.number(32)));
-    }
+    pointer(to);
     value condition;
     block slow;
     while (in_.ok() && in_.skip_mark(",")) {
       if (in_.skip_word("when")) {
         condition = operand(type::i1);
-        in_.comma();
-        if (!in_.skip_word("else")) {
-          in_.fail_here("expected 'else'");
-        }
-        slow = target();
+        slow = otherwise();
         break;
       }
       to.flags |= attribute_word();
@@ -1306,6 +1433,11 @@ private:
       in_.comma();
       const value index = operand();
       static_cast<void>(name == "ptradd" ? build_.ptradd(pointer, index) : build_.ptradd_s(pointer, index));
+      return true;
+    }
+    if (name == "fence") {
+      const memory_order o = order();
+      build_.fence(o);
       return true;
     }
     if (name == "inttoptr") {

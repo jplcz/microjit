@@ -9,8 +9,8 @@ SPDX-License-Identifier: BSD-2-Clause
 **Status: being implemented.** In `microjit/ir/` there are types, profiles, the integer operations on numbers
 (`eval.hpp`), the module with its builder and verifier (`module.hpp`, `builder.hpp`, `verifier.hpp`), the text format
 (`text.hpp`), the reference interpreter (`interpreter.hpp`) and an optimizer (`optimizer.hpp`). `microjit/codegen/` has
-the code generators for x86-64, AArch64, RISC-V (64 and 32 bits) and Cortex-M. Still missing in these are floating
-point and atomics. The rest is a proposal.
+the code generators for x86-64, AArch64, RISC-V (64 and 32 bits) and Cortex-M. Still missing in these is floating
+point. The rest is a proposal.
 [Section 14](#14-decisions) lists what is decided and what is still open.
 
 This document defines the *input* of microjit: the intermediate representation (IR) that a program hands over to get
@@ -293,7 +293,7 @@ If `%ram` is true, this is the plain load. Otherwise the load is **not** perform
 
 | Form | For |
 |---|---|
-| `load` or `store` with `when %c, else ^slow(args)` | Memory that may be a device, or not mapped, or watched |
+| `load`, `store` or an atomic access with `when %c, else ^slow(args)` | Memory that may be a device, or not mapped, or watched |
 | `%x = detour.T %c, %fast, ^slow(args)` | Anything else: `%x` is `%fast` if `%c`, else what the slow block returns |
 | `load` or `store` with `on_fault ^slow(args)` | The same without a comparison, by page fault (section 7) |
 
@@ -386,11 +386,30 @@ and stored at any time while the function runs. With this promise, the optimizer
 loop and stores them where something can see them. Without it, a store that the program would not have done could undo
 the store of another thread.
 
-**Atomics**: `atomic_load`, `atomic_store`, `atomic_rmw.<op>` (`add and or xor xchg umin umax smin smax`),
-`atomic_cmpxchg` (two results: the old value, and whether it was exchanged) and `fence`, with the orders `relaxed`,
-`acquire`, `release`, `acq_rel` and `seq_cst` of C++. Addresses must be aligned. A target that cannot do a size without
-locks refuses it. Load-reserved/store-conditional has no equivalent; a guest's is done by a helper or with
-`atomic_cmpxchg`.
+**Atomics** are for memory that other threads use at the same time:
+
+| Operation | Meaning |
+|---|---|
+| `%v = atomic_load.T @mem, %p + 4, acquire` | `relaxed`, `acquire` or `seq_cst` |
+| `atomic_store.T @mem, %v, %p, release` | `relaxed`, `release` or `seq_cst` |
+| `%old = atomic_rmw.add.T @mem, %v, %p, seq_cst` | Also `and or xor xchg umin umax smin smax`. Gives what was there before |
+| `%old, %done = atomic_cmpxchg.T @mem, %expected, %wanted, %p, acq_rel` | Stores `%wanted` if `%expected` was there. `%done` says so |
+| `fence seq_cst` | Only an order, and not `relaxed` |
+
+- The orders are those of C++. `atomic_cmpxchg` has one: if it does not store, it is a load with the part of the order
+  that is for loads. It never fails without a reason.
+- `T` is `i8` to `i64`, or `ptr`, which can be loaded, stored and exchanged. The address must be a multiple of the size.
+- They use the byte order of the machine. For the other one, `bswap` goes around an exchange, a load or a store, and an
+  addition is a loop with `atomic_cmpxchg`.
+- Like other accesses, they may have a slow block: `..., relaxed, when %c, else ^slow(...)`. The one of `atomic_cmpxchg`
+  returns two values.
+- The optimizer never removes or joins them, and forgets what it knows of all regions but `readonly` and `private` ones.
+- None takes a lock. A target that cannot do a size without refuses it: `i64` with 32-bit registers, and all of them on
+  a RISC-V CPU without the extension A.
+- Load-reserved/store-conditional has no equivalent; a guest's is done by a helper or with `atomic_cmpxchg`.
+
+A compiled loop of load-reserved and store-conditional takes registers that other functions keep values in, but only in
+functions that have one. AArch64 needs no loops if `aarch64_options::lse` says that the CPU has the atomics of Armv8.1.
 
 **Stack**: `%s = stack_slot 24, align 8` gives the address of a fixed-size, aligned area in the function's frame, for
 instance for results that helpers return through memory. It belongs in the entry block, so there is one area for each

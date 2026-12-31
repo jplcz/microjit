@@ -109,6 +109,21 @@ func @work(%p: ptr, %n: i32) -> i32 {
   %u = load.i32 @rom, %y, be, when %o, else ^slow(%v)
   store.i32 @mem, %u, %y + 16, when %k, else ^other
   %g = detour.i32 %c, %u, ^slow(3)
+  %at = atomic_load.i32 @mem, %p, acquire
+  %at2 = atomic_load.ptr @mem, %p + 8, relaxed
+  %at3 = atomic_load.i32 @mem, %p + -4, seq_cst, when %k, else ^slow(%at)
+  atomic_store.i8 @mem, 1, %p, release
+  atomic_store.i32 @mem, %at3, %p + 4, seq_cst, when %k, else ^other
+  %old = atomic_rmw.add.i64 @mem, %w, %p, acq_rel
+  %old2 = atomic_rmw.smax.i16 @mem, -5, %p + 2, relaxed
+  %old3 = atomic_rmw.xchg.i32 @mem, %at, %p, seq_cst, when %k, else ^slow(1)
+  %old4 = atomic_rmw.xchg.ptr @mem, %at2, %p, seq_cst
+  %was, %done = atomic_cmpxchg.i32 @mem, %at, 5, %p, acq_rel
+  %was2, %done2 = atomic_cmpxchg.i32 @mem, 0, %was, %p + 64, release, when %done, else ^asked(%at3)
+  fence acquire
+  fence release
+  fence acq_rel
+  fence seq_cst
   %h, %i = call @helper(%g, %p)
   call @unknown()
   %h2, %i2 = call_indirect @helper, %y(%h, %p)
@@ -134,6 +149,8 @@ func @work(%p: ptr, %n: i32) -> i32 {
   trap
 slow ^slow(%s: i32) -> i32:
   resume %s
+slow ^asked(%s3: i32) -> (i32, i1):
+  resume %s3, 1
 slow ^other:
   resume
 exit ^out(%s2: i32):
@@ -318,6 +335,43 @@ TEST_F(IrText, RandomChanges) {
     accepted += round_trip(text).rfind("profile ", 0) == 0U ? 1 : 0;
   }
   EXPECT_GT(accepted, 100);
+}
+
+TEST_F(IrText, RefusesBadAtomics) {
+  EXPECT_EQ(refused("  %x = atomic_load.i32 @mem, %p, release\n  ret %x"),
+            "5:3: a load is relaxed, acquire or seq_cst");
+  EXPECT_EQ(refused("  %x = atomic_load.i32 @mem, %p, acq_rel\n  ret %x"),
+            "5:3: a load is relaxed, acquire or seq_cst");
+  EXPECT_EQ(refused("  atomic_store.i32 @mem, %n, %p, acquire\n  ret 1"),
+            "5:3: a store is relaxed, release or seq_cst");
+  EXPECT_EQ(refused("  fence relaxed\n  ret 1"), "5:3: a relaxed fence does nothing");
+  EXPECT_EQ(refused("  %x = atomic_load.i1 @mem, %p, relaxed\n  ret 1"),
+            "5:3: an atomic access is of an integer or pointer");
+  EXPECT_EQ(refused("  %x = atomic_rmw.add.ptr @mem, %p, %p, relaxed\n  ret 1"),
+            "5:3: a pointer can only be exchanged");
+  EXPECT_EQ(refused("  %x = atomic_load.i64 @mem, %p, relaxed\n  ret 1"),
+            "5:3: atomics on i64 are not in the module's profile");
+  EXPECT_EQ(refused("  %x = atomic_load.i32 @mem, %p\n  ret 1"), "6:3: expected ','");
+  EXPECT_EQ(refused("  %x = atomic_load.i32 @mem, %p, strong\n  ret 1"),
+            "5:34: expected relaxed, acquire, release, acq_rel or seq_cst");
+  EXPECT_EQ(refused("  %x = atomic_rmw.nand.i32 @mem, %n, %p, relaxed\n  ret 1"),
+            "5:8: unknown operation, or not with this type");
+  EXPECT_EQ(refused("  %x = atomic_cmpxchg.i32 @mem, 1, 2, %p, relaxed\n  ret 1"),
+            "5:3: the operation has another number of results");
+  EXPECT_EQ(refused("  %x, %y = atomic_cmpxchg.i32 @mem, 1, 2, %p, relaxed, when %c, else ^s\n  ret 1\nslow ^s -> "
+                    "i32:\n resume 1"),
+            "5:3: the slow block has other results");
+  EXPECT_EQ(refused("  ret 1\nslow ^s() -> (i32, i1, i1):\n resume 1, 1, 1"),
+            "6:1: only a slow block has results, at most two");
+  const auto m = parse("profile embedded.1 region @m func @f(%p: ptr) { ^e: atomic_store.i8 @m, 1, %p, relaxed ret }",
+                       reloco::default_allocator());
+  EXPECT_FALSE(m.has_value());
+  const auto fence = parse("profile embedded.1 func @f() { ^e: fence seq_cst ret }", reloco::default_allocator());
+  EXPECT_FALSE(fence.has_value());
+  const auto more = parse("profile embedded.1 + atomic region @m func @f(%p: ptr) { ^e: atomic_store.i8 @m, 1, %p, "
+                          "relaxed fence seq_cst ret }",
+                          reloco::default_allocator());
+  EXPECT_TRUE(more.has_value());
 }
 
 } // namespace

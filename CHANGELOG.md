@@ -38,3 +38,6 @@
   loaded and stored only where it matters.
 - Fixed: the optimizer lost a loop with two entries if one of them turned out never to be taken.
 - `codegen/placement.hpp`: puts generated code into executable memory, through an OS backend.
+- Atomic loads, stores, read-modify-write operations, compare-and-exchange and fences, in the builder, the text format,
+  the interpreter, the optimizer and on every target. A slow block may now have two results. New options:
+  `aarch64_options::lse` for the atomics of Armv8.1, and `riscv_options::a`, which is on, for the extension A.

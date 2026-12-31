@@ -166,6 +166,37 @@ public:
                                         value_list arguments) noexcept;
   MICROJIT_API void store(value stored, const address &to) noexcept;
   MICROJIT_API void store(value stored, const address &to, value condition, block slow, value_list arguments) noexcept;
+
+  /**
+   * @brief Atomic accesses, of integers from `i8` on and pointers. Other threads see each at once or not at all.
+   *
+   * The address has to be a multiple of the size. The memory has the machine's byte order, and there are no attributes.
+   * As with other accesses, @p slow is entered instead if a @p condition is given that does not hold.
+   */
+  [[nodiscard]] MICROJIT_API value atomic_load(type t, const address &from, memory_order order) noexcept;
+  [[nodiscard]] MICROJIT_API value atomic_load(type t, const address &from, memory_order order, value condition,
+                                               block slow, value_list arguments) noexcept;
+  MICROJIT_API void atomic_store(value stored, const address &to, memory_order order) noexcept;
+  MICROJIT_API void atomic_store(value stored, const address &to, memory_order order, value condition, block slow,
+                                 value_list arguments) noexcept;
+  /** @brief Changes the memory by @p op and @p with, and gives what was there before. A pointer has only `xchg`. */
+  // NOLINTNEXTLINE(modernize-use-nodiscard): it may be wanted for its effect
+  MICROJIT_API value atomic_rmw(atomic_op op, value with, const address &at, memory_order order) noexcept;
+  // NOLINTNEXTLINE(modernize-use-nodiscard): the same
+  MICROJIT_API value atomic_rmw(atomic_op op, value with, const address &at, memory_order order, value condition,
+                                block slow, value_list arguments) noexcept;
+  /**
+   * @brief Stores @p wanted if @p expected is there. Gives what was there, and whether it was stored.
+   *
+   * It does not fail for another reason. If it fails, it only loads: then @p order means what it does for a load.
+   */
+  // NOLINTNEXTLINE(modernize-use-nodiscard): the same
+  MICROJIT_API value_pair atomic_cmpxchg(value expected, value wanted, const address &at, memory_order order) noexcept;
+  // NOLINTNEXTLINE(modernize-use-nodiscard): the same
+  MICROJIT_API value_pair atomic_cmpxchg(value expected, value wanted, const address &at, memory_order order,
+                                         value condition, block slow, value_list arguments) noexcept;
+  MICROJIT_API void fence(memory_order order) noexcept;
+
   /** @brief @p fast if @p condition holds, else what @p slow gives. */
   [[nodiscard]] MICROJIT_API value detour(value condition, value fast, block slow, value_list arguments) noexcept;
 
@@ -250,6 +281,9 @@ private:
   MICROJIT_API void gives(type t) noexcept;
   MICROJIT_API value end(instruction in) noexcept;
 
+  /** @brief Starts an atomic access and adds its operands up to the pointer. */
+  [[nodiscard]] MICROJIT_API instruction start_atomic(opcode op, type t, std::uint8_t sub, value_list values,
+                                                      const address &at, attributes slow) noexcept;
   [[nodiscard]] MICROJIT_API value one(opcode op, type t, std::uint8_t sub, value_list values, type result) noexcept;
   [[nodiscard]] MICROJIT_API value_pair two(opcode op, std::uint8_t sub, value_list values, type t) noexcept;
   [[nodiscard]] function &body() noexcept RELOCO_LIFETIMEBOUND { return m_.functions_[function_]; }

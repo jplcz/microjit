@@ -15,6 +15,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -35,6 +36,28 @@ class CodegenX86 : public ::testing::Test {};
 // Generating is possible on every host.
 TEST_F(CodegenX86, RefusesWhatItCannotDo) { microjit_test::check_refusals<x86_64>(6); }
 TEST_F(CodegenX86, SourcePositions) { microjit_test::check_source_positions<x86_64>(); }
+
+// Only a store before a load can be late: `xchg` and `mfence` are for that. All that is locked is in order.
+TEST_F(CodegenX86, OrderOfMemory) {
+  const auto has = [](const std::string &operation, const std::vector<std::uint8_t> &wanted) {
+    const std::vector<std::uint8_t> code =
+        microjit_test::order_of_memory<x86_64, std::uint8_t>(operation, [](std::uint8_t) { return true; });
+    return std::search(code.begin(), code.end(), wanted.begin(), wanted.end()) != code.end();
+  };
+  const std::vector<std::uint8_t> late{0x0F, 0xAE, 0xF0};
+  EXPECT_TRUE(has("fence seq_cst", late));
+  EXPECT_FALSE(has("fence acq_rel", late));
+  const std::vector<std::uint8_t> exchange{0x87};
+  EXPECT_TRUE(has("atomic_store.i32 @m, %a, %p, seq_cst", exchange));
+  EXPECT_FALSE(has("atomic_store.i32 @m, %a, %p, release", exchange));
+  const std::vector<std::uint8_t> locked{0xF0};
+  const std::vector<std::string> operations{"add", "and", "umin"};
+  for (const std::string &each : operations) {
+    EXPECT_TRUE(has("%x = atomic_rmw." + each + ".i32 @m, %a, %p, relaxed %y = add.i32 %x, 1", locked));
+    EXPECT_TRUE(has("%x = atomic_rmw." + each + ".i32 @m, %a, %p, relaxed", locked));
+  }
+  EXPECT_TRUE(has("%x, %d = atomic_cmpxchg.i32 @m, %a, %b, %p, relaxed", locked));
+}
 
 #if defined(__x86_64__) && defined(__linux__)
 
@@ -67,6 +90,12 @@ TEST_F(CodegenX86, IndirectExternals) { microjit_test::check_indirect_externals<
 TEST_F(CodegenX86, ThreadedCode) { microjit_test::check_threaded_code<x86_64>(); }
 TEST_F(CodegenX86, Links) { microjit_test::check_links<x86_64>(); }
 TEST_F(CodegenX86, Variables) { microjit_test::check_variables<x86_64>(200); }
+TEST_F(CodegenX86, Atomics) { microjit_test::check_atomics<x86_64>(); }
+TEST_F(CodegenX86, AtomicsAmongManyValues) {
+  microjit_test::check_atomics_among_many_values<x86_64>(true);
+  microjit_test::check_atomics_among_many_values<x86_64>(false);
+}
+TEST_F(CodegenX86, AtomicsBetweenThreads) { microjit_test::check_atomics_between_threads<x86_64>(100000); }
 TEST_F(CodegenX86, LinkWhileRunning) { microjit_test::check_link_while_running<x86_64>(); }
 TEST_F(CodegenX86, ResultsInMemory) { microjit_test::check_results_in_memory<x86_64>(); }
 TEST_F(CodegenX86, StackSlots) {

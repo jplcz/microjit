@@ -202,6 +202,20 @@ public:
   void store_pair(reg first, reg second, reg base, std::int32_t offset) noexcept {
     pair(0xE840, first, second, base, offset);
   }
+  /** @brief For atomics, at a multiple of the size: `store_exclusive` stores only if nothing else has meanwhile. */
+  void load_exclusive(access how, reg to, reg base) noexcept {
+    const unsigned size = static_cast<unsigned>(how) & 3U;
+    put32(size == 2U ? 0xE850U | number(base) : 0xE8D0U | number(base),
+          number(to) << 12U | (size == 2U ? 0xF00U : 0xF4FU | size << 4U));
+  }
+  /** @brief @p failed becomes 0 if it was stored, and else 1. It is another register than the others. */
+  void store_exclusive(access how, reg failed, reg from, reg base) noexcept {
+    const unsigned size = static_cast<unsigned>(how) & 3U;
+    put32(size == 2U ? 0xE840U | number(base) : 0xE8C0U | number(base),
+          number(from) << 12U | (size == 2U ? number(failed) << 8U : 0xF40U | size << 4U | number(failed)));
+  }
+  /** @brief `dmb ish` */
+  void barrier() noexcept { put32(0xF3BF, 0x8F5B); }
   /** @brief Any of r0 to r12, and lr. */
   MICROJIT_API void push(reg_list list) noexcept;
   /** @brief Any of r0 to r12, and lr or pc. Popping pc returns. */

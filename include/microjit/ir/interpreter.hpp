@@ -75,7 +75,8 @@ public:
    * @brief Calls the function @p callee. At most @p steps instructions are run, those of its callees included.
    *
    * `invalid_argument` if @p callee is no function with a body or the numbers of arguments or results do not match,
-   * or if an indirect call finds no function that is called in this way at its address.
+   * or if an indirect call finds no function that is called in this way at its address, or an atomic access is not
+   * aligned. `unsupported_operation` if this machine has no atomic access of that size.
    * `allocation_failed` if memory runs out, in the middle of the run.
    */
   [[nodiscard]] MICROJIT_API reloco::result<outcome> try_call(symbol callee,
@@ -114,6 +115,7 @@ private:
   MICROJIT_API void spread(std::uint32_t first) noexcept;
   [[nodiscard]] MICROJIT_API reloco::result<void> try_go_to(const instruction &in, std::size_t at) noexcept;
   [[nodiscard]] MICROJIT_API reloco::result<void> try_access(const instruction &in) noexcept;
+  [[nodiscard]] MICROJIT_API reloco::result<void> try_atomic(const instruction &in, std::uintptr_t at) noexcept;
   [[nodiscard]] MICROJIT_API reloco::result<void> try_call_from(const instruction &in) noexcept;
   [[nodiscard]] MICROJIT_API reloco::optional<symbol> function_at(std::uint64_t address, symbol like) const noexcept;
   [[nodiscard]] MICROJIT_API reloco::result<void> try_add_slot(const instruction &in) noexcept;

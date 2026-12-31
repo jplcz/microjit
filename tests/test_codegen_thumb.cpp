@@ -87,6 +87,40 @@ TEST_F(CodegenThumb, HostFunctionsMayHaveManyResults) {
   EXPECT_STREQ(refusal("profile kernel.1 func host @f() -> (i64, i64, i32) { ^e: ret 1, 2, 3 }"), "");
 }
 
+// `dmb` before what releases, and after what acquires.
+TEST_F(CodegenThumb, OrderOfMemory) {
+  const auto order = [](const std::string &operation) {
+    const std::vector<std::uint16_t> found =
+        microjit_test::order_of_memory<thumb, std::uint16_t>(operation, [](std::uint16_t i) {
+          return i == 0xF3BFU || (i & 0xFFE0U) == 0xE840U || (i & 0xFF80U) == 0xF880U;
+        });
+    std::string text;
+    for (const std::uint16_t each : found) {
+      text.push_back(each == 0xF3BFU               ? 'b'
+                     : (each & 0xFFF0U) == 0xE850U ? 'l'
+                     : (each & 0xFFF0U) == 0xE840U ? 's'
+                                                   : 'a');
+    }
+    return text;
+  };
+  EXPECT_EQ(order("%x = atomic_load.i32 @m, %p + 2048, relaxed"), "a");
+  EXPECT_EQ(order("%x = atomic_load.i32 @m, %p + 2048, acquire"), "ab");
+  EXPECT_EQ(order("%x = atomic_load.i32 @m, %p + 2048, seq_cst"), "ab");
+  EXPECT_EQ(order("atomic_store.i32 @m, %a, %p + 2048, relaxed"), "a");
+  EXPECT_EQ(order("atomic_store.i32 @m, %a, %p + 2048, release"), "ba");
+  EXPECT_EQ(order("atomic_store.i32 @m, %a, %p + 2048, seq_cst"), "bab");
+  const std::string change = "%x = atomic_rmw.add.i32 @m, %a, %p, ";
+  const std::string exchange = "%x, %d = atomic_cmpxchg.i32 @m, %a, %b, %p, ";
+  for (const std::string &each : {change, exchange}) {
+    EXPECT_EQ(order(each + "relaxed"), "ls");
+    EXPECT_EQ(order(each + "acquire"), "lsb");
+    EXPECT_EQ(order(each + "release"), "bls");
+    EXPECT_EQ(order(each + "acq_rel"), "blsb");
+    EXPECT_EQ(order(each + "seq_cst"), "blsb");
+  }
+  EXPECT_EQ(order("fence release"), "b");
+}
+
 // The carry between the halves stays in the flags: push {lr}; sub sp; adds; adc; ...
 TEST_F(CodegenThumb, LongSumsKeepTheCarryInTheFlags) {
   const std::vector<unsigned> code =
@@ -371,6 +405,12 @@ TEST_F(CodegenThumb, IndirectExternals) { microjit_test::check_indirect_external
 TEST_F(CodegenThumb, ThreadedCode) { microjit_test::check_threaded_code<thumb>(); }
 TEST_F(CodegenThumb, Links) { microjit_test::check_links<thumb>(); }
 TEST_F(CodegenThumb, Variables) { microjit_test::check_variables<thumb>(200); }
+TEST_F(CodegenThumb, Atomics) { microjit_test::check_atomics<thumb>({}, false); }
+TEST_F(CodegenThumb, AtomicsAmongManyValues) {
+  microjit_test::check_atomics_among_many_values<thumb>(true);
+  microjit_test::check_atomics_among_many_values<thumb>(false);
+}
+TEST_F(CodegenThumb, AtomicsBetweenThreads) { microjit_test::check_atomics_between_threads<thumb>(50000); }
 TEST_F(CodegenThumb, LinkWhileRunning) { microjit_test::check_link_while_running<thumb>(); }
 TEST_F(CodegenThumb, ResultsInMemory) { microjit_test::check_results_in_memory<thumb>(); }
 TEST_F(CodegenThumb, StackSlots) {

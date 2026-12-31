@@ -46,6 +46,64 @@ template <class T> void store_at(std::uintptr_t at, std::uint64_t n, bool is_vol
   }
 }
 
+/** @brief `atomic_rmw` for a memory that contains @p old. */
+[[nodiscard]] inline std::uint64_t eval_atomic(atomic_op op, type t, std::uint64_t old, std::uint64_t with) noexcept {
+  switch (op) {
+  case atomic_op::add:
+    return eval(int_op::add, t, old, with);
+  case atomic_op::and_:
+    return old & with;
+  case atomic_op::or_:
+    return old | with;
+  case atomic_op::xor_:
+    return old ^ with;
+  case atomic_op::umin:
+    return eval(int_op::umin, t, old, with);
+  case atomic_op::umax:
+    return eval(int_op::umax, t, old, with);
+  case atomic_op::smin:
+    return eval(int_op::smin, t, old, with);
+  case atomic_op::smax:
+    return eval(int_op::smax, t, old, with);
+  case atomic_op::xchg:
+    break;
+  }
+  return with;
+}
+
+/** @brief Does the atomic access @p in to the `T` at @p at, with the operands @p a and @p b. Gives what was there, and
+ * whether it was exchanged. The order is always the strongest one. */
+template <class T>
+[[nodiscard]] reloco::result<int_with_flag> try_atomic_at(const instruction &in, type t, std::uintptr_t at,
+                                                          std::uint64_t a, std::uint64_t b) noexcept {
+  if (at % sizeof(T) != 0U) {
+    return reloco::unexpected(reloco::error::invalid_argument);
+  }
+  if constexpr ((sizeof(T) > 4U ? __GCC_ATOMIC_LLONG_LOCK_FREE : __GCC_ATOMIC_INT_LOCK_FREE) != 2) {
+    return reloco::unexpected(reloco::error::unsupported_operation);
+  } else {
+    T old{};
+    bool done = true;
+    RELOCO_UNSAFE("the program names the address, and memory is its responsibility (design document, principle 3)") {
+      using word [[gnu::aligned(sizeof(T))]] = T; // on some targets, those of 64 bits are often not; see above
+      word *const memory = reinterpret_cast<word *>(at);
+      if (in.op == opcode::atomic_store) {
+        __atomic_store_n(memory, static_cast<T>(a), __ATOMIC_SEQ_CST);
+      } else if (in.op == opcode::atomic_cmpxchg) {
+        old = static_cast<T>(a);
+        done = __atomic_compare_exchange_n(memory, &old, static_cast<T>(b), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+      } else {
+        old = __atomic_load_n(memory, __ATOMIC_SEQ_CST);
+        while (in.op == opcode::atomic_rmw &&
+               !__atomic_compare_exchange_n(memory, &old, static_cast<T>(eval_atomic(atomic_op_of(in), t, old, a)),
+                                            false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        }
+      }
+    }
+    return int_with_flag{old, done};
+  }
+}
+
 /** @brief The memory has the other byte order than this machine. */
 [[nodiscard]] constexpr bool is_swapped(attributes flags) noexcept {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
@@ -147,17 +205,38 @@ MICROJIT_API reloco::result<void> interpreter::try_go_to(const instruction &in, 
 
 MICROJIT_API reloco::result<void> interpreter::try_access(const instruction &in) noexcept {
   const bool stores = in.op == opcode::store;
-  const std::size_t pointer = stores ? 3U : 2U;
+  const std::size_t pointer = pointer_operand(in.op);
   if (in.flags.contains(attribute::has_slow) && get(word(in, pointer + 1U)) == 0U) {
     top().detour = top().at;
     return try_go_to(in, pointer + 2U);
   }
   const std::uint64_t offset = eval_sext(type::i32, type::i64, word(in, 1));
   const auto at = static_cast<std::uintptr_t>(get(word(in, pointer)) + offset);
+  if (is_atomic(in.op)) {
+    return try_atomic(in, at);
+  }
   if (stores) {
     detail::store_memory(in.of, at, get(word(in, 2)), in.flags);
   } else {
     set(in.first_result, detail::load_memory(in.of, at, in.flags));
+  }
+  top().at = in.next;
+  return {};
+}
+
+MICROJIT_API reloco::result<void> interpreter::try_atomic(const instruction &in, std::uintptr_t at) noexcept {
+  const type t = detail::bits_of(in.of);
+  const std::uint64_t a = in.op == opcode::atomic_load ? 0U : get(word(in, 2));
+  const std::uint64_t b = in.op == opcode::atomic_cmpxchg ? get(word(in, 3)) : 0U;
+  const int_with_flag done = RELOCO_TRY(t == type::i8    ? detail::try_atomic_at<std::uint8_t>(in, t, at, a, b)
+                                        : t == type::i16 ? detail::try_atomic_at<std::uint16_t>(in, t, at, a, b)
+                                        : t == type::i32 ? detail::try_atomic_at<std::uint32_t>(in, t, at, a, b)
+                                                         : detail::try_atomic_at<std::uint64_t>(in, t, at, a, b));
+  if (in.result_count > 0U) {
+    set(in.first_result, done.value);
+  }
+  if (in.result_count > 1U) {
+    set(in.first_result + 1U, done.flag ? 1U : 0U);
   }
   top().at = in.next;
   return {};
@@ -310,7 +389,15 @@ MICROJIT_API reloco::result<void> interpreter::try_step(const instruction &in) n
   switch (in.op) {
   case opcode::load:
   case opcode::store:
+  case opcode::atomic_load:
+  case opcode::atomic_store:
+  case opcode::atomic_rmw:
+  case opcode::atomic_cmpxchg:
     return try_access(in);
+  case opcode::fence:
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    top().at = in.next;
+    return {};
   case opcode::call:
   case opcode::call_indirect:
   case opcode::tail_call:

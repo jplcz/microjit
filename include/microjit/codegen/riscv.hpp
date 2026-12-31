@@ -51,8 +51,9 @@
 
 namespace microjit::codegen {
 
-/** @brief The CPU the code is for. By default, any with I and M. RVA22 and later have Zba and Zbb, RVA23 has all. */
+/** @brief The CPU the code is for. By default, any with I, M and A. RVA22 and later have Zba and Zbb, RVA23 has all. */
 struct riscv_options {
+  bool a = true;                        ///< Atomic accesses, which are refused without it.
   bool zba = false;                     ///< Shifted sums.
   bool zbb = false;                     ///< Rotation, counting bits, minimum and maximum.
   bool zicond = false;                  ///< `select` without a branch.

@@ -99,6 +99,39 @@ template <class Target> void check_source_positions() {
   EXPECT_EQ(found, (std::vector<std::uint32_t>{microjit::codegen::source_position::unknown, 7, 9}));
 }
 
+/// The code of all of @p text, as numbers of `T`.
+template <class Target, class T>
+std::vector<T> instructions_of(reloco::string_view text, const typename Target::options &options = {}) {
+  const ir::module m = parsed(text);
+  const auto code = Target::compile(m, options);
+  EXPECT_TRUE(code.has_value()) << code.error().message;
+  std::vector<T> all;
+  for (std::size_t i = 0; code && i + sizeof(T) <= code.value().bytes.size(); i += sizeof(T)) {
+    std::uint32_t one = 0;
+    for (std::size_t k = 0; k < sizeof(T); ++k) {
+      one |= std::uint32_t{code.value().bytes[i + k]} << 8U * k;
+    }
+    all.push_back(static_cast<T>(one));
+  }
+  return all;
+}
+
+/// The instructions about the order of memory for an operation, of which @p matters finds those that count. Threads
+/// rarely show that one is missing, and an emulator may never.
+template <class Target, class T, class Matters>
+std::vector<T> order_of_memory(const std::string &operation, Matters matters,
+                               const typename Target::options &options = {}) {
+  const std::string text =
+      "profile kernel.1 region @m func @f(%p: ptr, %a: i32, %b: i32) -> i32 {\n^e: " + operation + "\nret %a }";
+  std::vector<T> found;
+  for (const T each : instructions_of<Target, T>(text, options)) {
+    if (matters(each)) {
+      found.push_back(each);
+    }
+  }
+  return found;
+}
+
 #if defined(__linux__)
 
 /// How far the frame of a function is from where calling conventions want it, with garbage above the 16 bits that
@@ -1085,12 +1118,238 @@ template <class Target> void check_variables(std::uint32_t most) {
   }
 }
 
+/// Atomic accesses in the memory `bytes`, each at the place @p at. What is beside it must not change.
+struct atomic_memory {
+  alignas(16) reloco::array<unsigned char, 32> bytes{};
+
+  void put(std::size_t at, unsigned size, std::uint64_t n) {
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+      bytes[i] = static_cast<unsigned char>(0x81U + i * 3U);
+    }
+    for (std::size_t i = 0; i < size; ++i) {
+      bytes[at + i] = static_cast<unsigned char>(n >> (8U * i));
+    }
+  }
+  bool operator==(const atomic_memory &o) const { return bytes == o.bytes; }
+};
+
+/// Every atomic operation in every size with values at the edges. There are only orders of memory where there are more
+/// threads, but each is another code.
+template <class Target> void check_atomics(const typename Target::options &options = {}, bool with_long = true) {
+  using change = void(unsigned char *, std::uint64_t, std::uint64_t, two_words *);
+  const std::vector<std::string> changes{"add", "and", "or", "xor", "xchg", "umin", "umax", "smin", "smax"};
+  const std::vector<ir::int_op> does{ir::int_op::add,  ir::int_op::and_, ir::int_op::or_,
+                                     ir::int_op::xor_, ir::int_op::add,  ir::int_op::umin,
+                                     ir::int_op::umax, ir::int_op::smin, ir::int_op::smax};
+  const std::vector<std::string> orders{"relaxed", "acquire", "release", "acq_rel", "seq_cst"};
+  for (const ir::type t : {ir::type::i8, ir::type::i16, ir::type::i32, ir::type::i64}) {
+    if (t == ir::type::i64 && !with_long) {
+      continue;
+    }
+    const unsigned size = ir::integer_bits(t) / 8U;
+    const std::string name = "i" + std::to_string(ir::integer_bits(t));
+    const std::string cut = t == ir::type::i64 ? " %a = or.i64 %x, 0 %b = or.i64 %y, 0\n"
+                                               : " %a = trunc." + name + " %x %b = trunc." + name + " %y\n";
+    const std::string wide = t == ir::type::i64 ? std::string("%w = or.i64 %r, 0") : std::string("%w = zext.i64 %r");
+    const std::string at = std::to_string(size) + ", "; // with an offset, as every other one has
+    std::string text =
+        std::string("profile kernel.1") + (with_long ? " + atomic_long" : "") + "\nregion @m\nregion @out\n";
+    auto add = [&](const std::string &function, const std::string &body) {
+      text += "func host @" + function + "(%p: ptr, %x: i64, %y: i64, %to: ptr) {\n^e:" + cut + body +
+              "\nstore.i64 @out, %w, %to store.i64 @out, %f, %to + 8 ret }\n";
+    };
+    for (std::size_t o = 0; o < orders.size(); ++o) {
+      const std::string order = orders.at(o);
+      for (const std::string &each : changes) {
+        const std::string what = "atomic_rmw." + each + "." + name + " @m, %a, %p + " + at + order;
+        add(each + "_" + order, "%r = " + what + " " + wide + " %f = or.i64 0, 0");
+        add(each + "_only_" + order, "%r = " + what + " %w = or.i64 0, 0 %f = or.i64 0, 0");
+      }
+      const std::string exchange = "atomic_cmpxchg." + name + " @m, %a, %b, %p + " + at + order;
+      add("both_" + order, "%r, %d = " + exchange + " " + wide + " %f = zext.i64 %d");
+      add("old_" + order, "%r, %d = " + exchange + " " + wide + " %f = or.i64 0, 0");
+      add("done_" + order, "%r, %d = " + exchange + " %w = select.i64 %d, 7, 9 %f = or.i64 0, 0");
+      if (o != 2U && o != 3U) {
+        add("load_" + order, "%r = atomic_load." + name + " @m, %p + " + at + order + " " + wide + " %f = or.i64 0, 0");
+      }
+      if (o != 1U && o != 3U) {
+        add("store_" + order,
+            "atomic_store." + name + " @m, %a, %p + " + at + order + " %w = or.i64 0, 0 %f = or.i64 0, 0");
+      }
+    }
+    const compiled<Target> c(text, options);
+    auto check = [&](const std::string &function, std::uint64_t old, std::uint64_t a, std::uint64_t b,
+                     std::uint64_t after, const two_words &gives) {
+      // Everywhere in a word.
+      for (std::size_t offset = 0; offset + size <= 8U; offset += size) {
+        atomic_memory is;
+        atomic_memory wanted;
+        is.put(offset + size, size, old);
+        wanted.put(offset + size, size, after);
+        two_words r{99, 99};
+        const auto pointer = reloco::span<unsigned char>(is.bytes).subspan(offset);
+        c.template function<change>(function)(pointer.data(), a, b, &r);
+        EXPECT_TRUE(is == wanted) << function << "." << name << " " << old << ", " << a << ", " << b;
+        EXPECT_TRUE(r.first == gives.first && r.second == gives.second)
+            << function << "." << name << " " << old << ", " << a << ", " << b << ": " << r.first << ", " << r.second;
+      }
+    };
+    const std::vector<std::uint64_t> edges = edges_of(t);
+    for (const std::string &order : orders) {
+      for (const std::uint64_t old : edges) {
+        for (const std::uint64_t a : edges) {
+          for (std::size_t k = 0; k < changes.size(); ++k) {
+            const std::uint64_t after = changes.at(k) == "xchg" ? a : ir::eval(does.at(k), t, old, a);
+            check(changes.at(k) + "_" + order, old, a, 0, after, {old, 0});
+            check(changes.at(k) + "_only_" + order, old, a, 0, after, {0, 0});
+          }
+          for (const std::uint64_t b : {edges.at(1), edges.at(3)}) {
+            const std::uint64_t after = old == a ? b : old;
+            check("both_" + order, old, a, b, after, {old, old == a ? 1U : 0U});
+            check("old_" + order, old, a, b, after, {old, 0});
+            check("done_" + order, old, a, b, after, {old == a ? 7U : 9U, 0});
+          }
+          if (order != "acquire" && order != "acq_rel") {
+            check("store_" + order, old, a, 0, a, {0, 0});
+          }
+        }
+        if (order != "release" && order != "acq_rel") {
+          check("load_" + order, old, 0, 0, old, {old, 0});
+        }
+      }
+    }
+  }
+}
+
+/// More values than there are registers, while atomic accesses need some of their own. Without @p exchanges, other
+/// operations do the same as those, so that only the others ask for registers.
+template <class Target>
+void check_atomics_among_many_values(bool exchanges, const typename Target::options &options = {}) {
+  constexpr unsigned count = 30;
+  std::string text = "profile kernel.1\nregion @m\nfunc host @f(%p: ptr) -> i32 {\n^e:\n";
+  for (unsigned i = 0; i < count; ++i) {
+    text += "%v" + std::to_string(i) + " = load.i32 @m, %p + " + std::to_string(16U + 4U * i) + "\n";
+  }
+  text += "%a = atomic_rmw.add.i32 @m, %v3, %p, seq_cst\n%b = atomic_rmw.smax.i8 @m, %x, %p + 5, seq_cst\n";
+  if (exchanges) {
+    text += "%c, %d = atomic_cmpxchg.i32 @m, %v4, %v5, %p + 8, seq_cst\n"
+            "%g, %h = atomic_cmpxchg.i16 @m, %y, 77, %p + 14, seq_cst\n";
+  } else {
+    text += "%c = load.i32 @m, %p + 8\nstore.i32 @m, %v5, %p + 8\n%d = icmp.eq.i32 %c, %v4\n"
+            "%g = load.i16 @m, %p + 14\nstore.i16 @m, 77, %p + 14\n%h = icmp.eq.i16 %g, %y\n";
+  }
+  text.insert(text.find("%a = "), "%x = trunc.i8 %v6\n%y = trunc.i16 %v7\n");
+  text += "%b2 = zext.i32 %b\n%d2 = zext.i32 %d\n%g2 = zext.i32 %g\n%h2 = zext.i32 %h\n%s = or.i32 %a, 0\n";
+  std::string sum = "%s";
+  const std::vector<std::string> others{"%b2", "%c", "%d2", "%g2", "%h2"};
+  std::vector<std::string> all = others;
+  for (unsigned i = 0; i < count; ++i) {
+    all.push_back("%v" + std::to_string(i));
+  }
+  for (std::size_t i = 0; i < all.size(); ++i) {
+    const std::string scaled = "%m" + std::to_string(i);
+    const std::string next = "%s" + std::to_string(i);
+    text += scaled + " = mul.i32 " + sum + ", 31\n" + next + " = add.i32 " + scaled + ", " + all.at(i) + "\n";
+    sum = next;
+  }
+  text += "ret " + sum + "\n}";
+  const compiled<Target> c(text, options);
+  std::vector<std::uint32_t> words(4U + count);
+  for (std::uint32_t i = 0; i < words.size(); ++i) {
+    words.at(i) = 0x01010101U * (i + 100U);
+  }
+  words.at(2) = words.at(8);         // so that this is exchanged
+  words.at(3) = words.at(11) << 16U; // and this, in the upper half
+  std::uint32_t expected = words.at(0);
+  const std::vector<std::uint32_t> old{words.at(1) >> 8U & 0xFFU, words.at(2), 1U, words.at(3) >> 16U, 1U};
+  for (const std::uint32_t each : old) {
+    expected = expected * 31U + each;
+  }
+  for (std::size_t i = 4; i < words.size(); ++i) {
+    expected = expected * 31U + words.at(i);
+  }
+  std::vector<std::uint32_t> after = words;
+  after.at(0) += words.at(7);
+  after.at(1) = (words.at(1) & 0xFFFF00FFU) | (words.at(10) & 0xFFU) << 8U;
+  after.at(2) = words.at(9);
+  after.at(3) = 77U << 16U;
+  EXPECT_EQ(c.template function<std::uint32_t(void *)>("f")(words.data()), expected);
+  EXPECT_EQ(words, after);
+}
+
+/// Threads that change the same words, and parts of one word, and other memory while they have a lock.
+template <class Target>
+void check_atomics_between_threads(std::uint32_t rounds, const typename Target::options &options = {}) {
+  constexpr std::uint32_t most = 4;
+  const compiled<Target> c(R"(profile kernel.1
+region @m
+func host @run(%p: ptr, %n: i32) {
+^e:
+  br ^loop(%n)
+^loop(%left: i32):
+  %1 = atomic_rmw.add.i32 @m, 1, %p, relaxed
+  %2 = atomic_rmw.add.i8 @m, 1, %p + 4, relaxed
+  %3 = atomic_rmw.add.i8 @m, 3, %p + 5, relaxed
+  %4 = atomic_rmw.xor.i16 @m, 0x5A5A, %p + 6, acq_rel
+  %first = atomic_load.i32 @m, %p + 8, relaxed
+  br ^try(%first)
+^try(%old: i32):
+  %new = add.i32 %old, 5
+  %now, %done = atomic_cmpxchg.i32 @m, %old, %new, %p + 8, relaxed
+  br_if %done, ^lock, ^try(%now)
+^lock:
+  %taken = atomic_rmw.xchg.i8 @m, 1, %p + 12, acquire
+  %free = icmp.eq.i8 %taken, 0
+  br_if %free, ^mine, ^lock
+^mine:
+  %a = load.i32 @m, %p + 16
+  %b = load.i32 @m, %p + 20
+  %a2 = add.i32 %a, 1
+  %b2 = add.i32 %b, %a2
+  store.i32 @m, %a2, %p + 16
+  store.i32 @m, %b2, %p + 20
+  atomic_store.i8 @m, 0, %p + 12, release
+  %fewer = sub.i32 %left, 1
+  %more = icmp.ne.i32 %fewer, 0
+  br_if %more, ^loop(%fewer), ^out
+^out:
+  ret
+})",
+                           options);
+  reloco::array<std::atomic<std::uint32_t>, 8> words{};
+  const auto run = c.template function<void(void *, std::uint32_t)>("run");
+  std::atomic<std::uint32_t> waiting{0};
+  const auto done = reloco::scope([&](reloco::thread_scope &threads) {
+    std::vector<reloco::result<reloco::scoped_join_handle<void>>> running; // each waits for its thread when it goes
+    for (std::uint32_t i = 0; i < most; ++i) {
+      running.push_back(threads.spawn([&] {
+        waiting.fetch_add(1);
+        while (waiting.load() < most) { // all at once
+          std::this_thread::yield();
+        }
+        run(words.data(), rounds);
+      }));
+    }
+    for (const auto &each : running) {
+      ASSERT_TRUE(each.has_value());
+    }
+  });
+  EXPECT_TRUE(done.has_value());
+  const std::uint32_t all = most * rounds;
+  EXPECT_EQ(words[0].load(), all);
+  EXPECT_EQ(words[1].load(), (all & 0xFFU) | (all * 3U & 0xFFU) << 8U); // an even number of the same `xor`s
+  EXPECT_EQ(words[2].load(), all * 5U);
+  EXPECT_EQ(words[3].load(), 0U);
+  EXPECT_EQ(words[4].load(), all);
+  EXPECT_EQ(words[5].load(), static_cast<std::uint32_t>(std::uint64_t{all} * (std::uint64_t{all} + 1U) / 2U));
+}
+
 /// Runs random programs, as they are and optimized; `options_for(seed)` are the options for one.
 template <class Target, class OptionsFor> void check_random_programs(std::uint32_t most, OptionsFor options_for) {
   const seeds chosen = seeds_to_test(most);
   for (std::uint32_t i = 0; i < chosen.count; ++i) {
     const std::uint32_t seed = chosen.first + i;
-    const std::string text = program_for(seed);
+    const std::string text = program_for(seed, true);
     const ir::module m = parsed(text);
     ir::module better = parsed(text);
     ASSERT_TRUE(ir::try_optimize(better, reloco::default_allocator()).has_value());

@@ -80,16 +80,14 @@ public:
     require(!b || b.value().kind == block_kind::exit, "a guard needs an exit block");
   }
 
-  /** @brief A slow block that gives @p result, or nothing if that is empty. */
-  void slow(reloco::optional<type> result) noexcept {
+  /** @brief A slow block that gives values of the types @p results. */
+  void slow(reloco::span<const type> results) noexcept {
     const reloco::optional<block_info> b = target();
     if (!b) {
       return;
     }
     require(b.value().kind == block_kind::slow, "the target must be a slow block");
-    const reloco::span<const type> given = m_.results(b.value().shape);
-    require(result ? given.size() == 1U && given[0] == result.value() : given.empty(),
-            "the slow block has other results");
+    require(same_types(m_.results(b.value().shape), results), "the slow block has other results");
   }
 
   [[nodiscard]] bool ok() const noexcept { return message_ == nullptr; }
@@ -138,6 +136,12 @@ private:
   return !words.empty() && words[0] < f.values().size() ? f.values()[words[0]].of : type::i1;
 }
 
+/** @brief A slow block that gives one @p t. */
+inline void check_slow_of(operand_checker &check, type t) noexcept {
+  const reloco::array<type, 1> result{{t}};
+  check.slow(result);
+}
+
 inline void check_access(operand_checker &check, const module &m, const instruction &in, bool stores) noexcept {
   const std::uint32_t where = check.word();
   static_cast<void>(check.word()); // the offset: any will do
@@ -152,8 +156,55 @@ inline void check_access(operand_checker &check, const module &m, const instruct
   check.value_of(type::ptr);
   if (in.flags.contains(attribute::has_slow)) {
     check.value_of(type::i1);
-    check.slow(stores ? reloco::optional<type>() : reloco::optional<type>(in.of));
+    if (stores) {
+      check.slow({});
+    } else {
+      check_slow_of(check, in.of);
+    }
   }
+}
+
+inline void check_order(operand_checker &check, const module &m, const instruction &in) noexcept {
+  const memory_order order = order_of(in);
+  check.require(m.groups().contains(group::atomic), "atomics are not in the module's profile");
+  check.require(order <= memory_order::seq_cst, "unknown order");
+  check.require(in.op != opcode::atomic_load || !releases(order) || order == memory_order::seq_cst,
+                "a load is relaxed, acquire or seq_cst");
+  check.require(in.op != opcode::atomic_store || !acquires(order) || order == memory_order::seq_cst,
+                "a store is relaxed, release or seq_cst");
+  check.require(in.op != opcode::fence || order != memory_order::relaxed, "a relaxed fence does nothing");
+}
+
+inline void check_atomic(operand_checker &check, const module &m, const function &f, const instruction &in) noexcept {
+  const type t = in.of;
+  const bool only_loads = in.op == opcode::atomic_load;
+  check_order(check, m, in);
+  check.require(t != type::i64 || m.groups().contains(group::atomic_long),
+                "atomics on i64 are not in the module's profile");
+  check.require(t == type::ptr || (is_integer(t) && t != type::i1), "an atomic access is of an integer or pointer");
+  check.require(!in.flags.intersects(attribute::aligned | attribute::little | attribute::big | attribute::volatile_),
+                "an atomic access is aligned, in the machine's byte order, and has no attributes");
+  if (in.op == opcode::atomic_rmw) {
+    check.require(atomic_op_of(in) <= atomic_op::smax, "unknown operation");
+    check.require(t != type::ptr || atomic_op_of(in) == atomic_op::xchg, "a pointer can only be exchanged");
+  }
+  const std::uint32_t where = check.word();
+  static_cast<void>(check.word()); // the offset
+  check.require(where < m.regions().size(), "an access needs a region of this module");
+  check.require(only_loads || where >= m.regions().size() || m.regions()[where].kind != region_kind::read_only,
+                "a store into a region that is read-only");
+  for (std::uint32_t k = 2; k < pointer_operand(in.op); ++k) {
+    check.value_of(t);
+  }
+  check.value_of(type::ptr);
+  const reloco::array<type, 2> both{{t, type::i1}};
+  const std::size_t count = in.op == opcode::atomic_store ? 0U : in.op == opcode::atomic_cmpxchg ? 2U : 1U;
+  const reloco::span<const type> results = reloco::span<const type>(both).subspan(0, count);
+  if (in.flags.contains(attribute::has_slow)) {
+    check.value_of(type::i1);
+    check.slow(results);
+  }
+  check.results(gives(f, in, results));
 }
 
 inline void check_conversion(operand_checker &check, const function &f, const instruction &in) noexcept {
@@ -245,8 +296,7 @@ MICROJIT_API const char *RELOCO_STATIC_STR check_instruction(const module &m, co
   const type t = in.of;
 
   check.require(m.groups().contains(required_group(t)), "the type is not in the module's profile");
-  const bool access = in.op == opcode::load || in.op == opcode::store;
-  check.require(access || in.flags == attributes{}, "only accesses have attributes");
+  check.require(is_access(in.op) || in.flags == attributes{}, "only accesses have attributes");
   detail::check_place(check, m, f, in);
 
   switch (in.op) {
@@ -331,8 +381,18 @@ MICROJIT_API const char *RELOCO_STATIC_STR check_instruction(const module &m, co
   case opcode::detour:
     check.value_of(type::i1);
     check.value_of(t);
-    check.slow(in.of);
+    detail::check_slow_of(check, t);
     check.results(detail::gives(f, in, t));
+    break;
+  case opcode::atomic_load:
+  case opcode::atomic_store:
+  case opcode::atomic_rmw:
+  case opcode::atomic_cmpxchg:
+    detail::check_atomic(check, m, f, in);
+    break;
+  case opcode::fence:
+    detail::check_order(check, m, in);
+    check.results(in.result_count == 0U);
     break;
   case opcode::call:
   case opcode::call_indirect:

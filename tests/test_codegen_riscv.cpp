@@ -41,6 +41,52 @@ class CodegenRiscv : public ::testing::Test {};
 
 // Generating is possible on every host.
 TEST_F(CodegenRiscv, RefusesWhatItCannotDo) { microjit_test::check_refusals<riscv64>(8); }
+TEST_F(CodegenRiscv, RefusesAtomicsWithoutTheExtension) {
+  riscv64::options without;
+  without.a = false;
+  const reloco::string_view text =
+      "profile kernel.1 region @m func @f(%p: ptr) { ^e: atomic_store.i8 @m, 1, %p, relaxed ret }";
+  EXPECT_STREQ(microjit_test::refusal<riscv64>(text, without), "atomic accesses need the extension A");
+  EXPECT_STREQ(microjit_test::refusal<riscv64>(text), "");
+}
+TEST_F(CodegenRiscv, OrderOfMemory) {
+  using all = std::vector<std::uint32_t>;
+  // All fences, and what `aq` and `rl` say in the others.
+  const auto order = [](const std::string &operation) {
+    all found = microjit_test::order_of_memory<riscv64, std::uint32_t>(
+        operation, [](std::uint32_t i) { return (i & 0x7FU) == 0x0FU || (i & 0x7FU) == 0x2FU; });
+    for (std::uint32_t &each : found) {
+      each = (each & 0x7FU) == 0x0FU ? each : each >> 25U & 3U;
+    }
+    return found;
+  };
+  constexpr std::uint32_t read_all = 0x0230000F; // fence r, rw
+  constexpr std::uint32_t all_write = 0x0310000F;
+  constexpr std::uint32_t full = 0x0330000F;
+  EXPECT_EQ(order("%x = atomic_load.i32 @m, %p, relaxed"), all{});
+  EXPECT_EQ(order("%x = atomic_load.i32 @m, %p, acquire"), all{read_all});
+  EXPECT_EQ(order("%x = atomic_load.i32 @m, %p, seq_cst"), (all{full, read_all}));
+  EXPECT_EQ(order("atomic_store.i32 @m, %a, %p, relaxed"), all{});
+  EXPECT_EQ(order("atomic_store.i32 @m, %a, %p, release"), all{all_write});
+  EXPECT_EQ(order("atomic_store.i32 @m, %a, %p, seq_cst"), (all{all_write, full}));
+  EXPECT_EQ(order("%x = atomic_rmw.add.i32 @m, %a, %p, relaxed"), all{0});
+  EXPECT_EQ(order("%x = atomic_rmw.add.i32 @m, %a, %p, acquire"), all{2});
+  EXPECT_EQ(order("%x = atomic_rmw.add.i32 @m, %a, %p, release"), all{1});
+  EXPECT_EQ(order("%x = atomic_rmw.add.i32 @m, %a, %p, seq_cst"), all{3});
+  const std::string exchange = "%x, %d = atomic_cmpxchg.i32 @m, %a, %b, %p, ";
+  const std::string small = "%x = atomic_rmw.xchg.i8 @m, 1, %p, ";
+  for (const std::string &each : {exchange, small}) {
+    EXPECT_EQ(order(each + "relaxed"), (all{0, 0}));
+    EXPECT_EQ(order(each + "acquire"), (all{2, 0}));
+    EXPECT_EQ(order(each + "release"), (all{0, 1}));
+    EXPECT_EQ(order(each + "acq_rel"), (all{2, 1}));
+    EXPECT_EQ(order(each + "seq_cst"), (all{3, 1}));
+  }
+  EXPECT_EQ(order("fence acquire"), all{read_all});
+  EXPECT_EQ(order("fence release"), all{all_write});
+  EXPECT_EQ(order("fence acq_rel"), all{0x8330000F}); // fence.tso
+  EXPECT_EQ(order("fence seq_cst"), all{full});
+}
 TEST_F(CodegenRiscv, SourcePositions) { microjit_test::check_source_positions<riscv64>(); }
 
 // Code for 32 bits is run by the firmware in tests/firmware/.
@@ -92,6 +138,12 @@ TEST_F(CodegenRiscv, IndirectExternals) { microjit_test::check_indirect_external
 TEST_F(CodegenRiscv, ThreadedCode) { microjit_test::check_threaded_code<riscv64>(); }
 TEST_F(CodegenRiscv, Links) { microjit_test::check_links<riscv64>(); }
 TEST_F(CodegenRiscv, Variables) { microjit_test::check_variables<riscv64>(200); }
+TEST_F(CodegenRiscv, Atomics) { microjit_test::check_atomics<riscv64>(); }
+TEST_F(CodegenRiscv, AtomicsAmongManyValues) {
+  microjit_test::check_atomics_among_many_values<riscv64>(true);
+  microjit_test::check_atomics_among_many_values<riscv64>(false);
+}
+TEST_F(CodegenRiscv, AtomicsBetweenThreads) { microjit_test::check_atomics_between_threads<riscv64>(50000); }
 TEST_F(CodegenRiscv, LinkWhileRunning) { microjit_test::check_link_while_running<riscv64>(); }
 TEST_F(CodegenRiscv, ResultsInMemory) { microjit_test::check_results_in_memory<riscv64>(); }
 TEST_F(CodegenRiscv, StackSlots) {

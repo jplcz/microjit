@@ -17,22 +17,36 @@ namespace detail {
   return found;
 }
 
+/**
+ * @brief The regions that may be others after the atomic access or fence @p in, or have to be as they are before it.
+ *
+ * That is every shared one, as other threads may wait for what this one has stored, or the other way round. It does not
+ * depend on the order, so no use is made of a weaker one.
+ */
+[[nodiscard]] inline std::uint64_t touched_by_atomic(const module &m, const function &f,
+                                                     const instruction &in) noexcept {
+  const std::uint64_t own = in.op == opcode::fence ? 0U : std::uint64_t{1} << f.operands(in)[0];
+  return regions_of(m, region_kind::shared) | (own & ~regions_of(m, region_kind::read_only));
+}
+
 /** @brief The regions that @p in may write itself, without its slow block. */
 [[nodiscard]] inline std::uint64_t writes_of(const module &m, const function &f, const instruction &in,
                                              std::uint64_t read_only) noexcept {
   if (in.op == opcode::store) {
     return std::uint64_t{1} << f.operands(in)[0];
   }
+  if (is_atomic(in.op) || in.op == opcode::fence) {
+    return touched_by_atomic(m, f, in);
+  }
   return is_call(in.op) ? m.symbols()[f.operands(in)[0]].touches.writes & ~read_only : 0U;
 }
 
 /** @brief Which operand of @p in its first target is, if it has targets. */
 [[nodiscard]] constexpr std::size_t first_target(const instruction &in) noexcept {
+  if (is_access(in.op)) {
+    return pointer_operand(in.op) + std::size_t{2};
+  }
   switch (in.op) {
-  case opcode::load:
-    return 4;
-  case opcode::store:
-    return 5;
   case opcode::detour:
     return 2;
   case opcode::br:
@@ -464,6 +478,9 @@ private:
           const effects touched = m_.symbols_[word(in, 0)].touches;
           usable &= ~(touched.reads | touched.writes);
         }
+        if (is_atomic(in.op)) {
+          usable &= ~(std::uint64_t{1} << word(in, 0));
+        }
         const bool access = in.op == opcode::load || in.op == opcode::store;
         // What is moved out of this loop reads the memory before it.
         const bool stays = moved_to_[i] == none || (moved_to_[i] != h && loops_.contains(h, moved_to_[i]));
@@ -637,8 +654,7 @@ private:
       RELOCO_RETURN_IF_ERROR(made_.try_add_value(value_kind::parameter, types_[k], index));
     }
     if (kept.stored > 0U) {
-      const std::size_t given = std::size_t{info.shape.first} + info.shape.parameter_count;
-      const reloco::array<type, 1> results{{info.shape.result_count > 0U ? m_.types_[given] : type::i32}};
+      const reloco::array<type, 2> results = detail::results_of(m_, info.shape);
       info.shape = RELOCO_TRY(
           m_.try_add_signature(types_, reloco::span<const type>(results).subspan(0, info.shape.result_count)));
     }
@@ -812,8 +828,7 @@ private:
     const std::size_t other = in.op == opcode::br_if ? targets + 2U + word(in, targets + 1U) : in.operand_count;
     const std::uint32_t second = other < in.operand_count ? RELOCO_TRY(try_find_target(in, other, p)) : none;
     words_.clear();
-    const bool access = in.op == opcode::load || in.op == opcode::store;
-    const std::size_t raw = access || in.op == opcode::stack_slot                              ? 2U
+    const std::size_t raw = is_access(in.op) || in.op == opcode::stack_slot                    ? 2U
                             : is_call(in.op) || is_tail_call(in.op) || in.op == opcode::source ? 1U
                                                                                                : 0U;
     for (std::size_t k = 0; k < targets; ++k) {

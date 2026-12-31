@@ -198,4 +198,77 @@ TEST_F(Aarch64Encoder, RefusesUnboundLabel) {
   EXPECT_EQ(done.error(), reloco::error::invalid_argument);
 }
 
+TEST_F(Aarch64Encoder, Atomics) {
+  check([](encoder &e) { e.load_acquire(access::u8, reg::x3, reg::x5); }, "a3fcdf08", "ldarb w3, [x5]");
+  check([](encoder &e) { e.store_release(access::u8, reg::x3, reg::sp); }, "e3ff9f08", "stlrb w3, [sp]");
+  check([](encoder &e) { e.load_exclusive(access::u8, false, reg::x3, reg::x5); }, "a37c5f08", "ldxrb w3, [x5]");
+  check([](encoder &e) { e.load_exclusive(access::u8, true, reg::x3, reg::x5); }, "a3fc5f08", "ldaxrb w3, [x5]");
+  check([](encoder &e) { e.store_exclusive(access::u8, false, reg::x14, reg::x3, reg::x5); }, "a37c0e08",
+        "stxrb w14, w3, [x5]");
+  check([](encoder &e) { e.store_exclusive(access::u8, true, reg::x14, reg::zr, reg::x5); }, "bffc0e08",
+        "stlxrb w14, wzr, [x5]");
+  check([](encoder &e) { e.compare_exchange(access::u8, true, true, reg::x3, reg::x4, reg::x5); }, "a4fce308",
+        "casalb w3, w4, [x5]");
+  check([](encoder &e) { e.load_acquire(access::u16, reg::x3, reg::x5); }, "a3fcdf48", "ldarh w3, [x5]");
+  check([](encoder &e) { e.store_release(access::u16, reg::x3, reg::sp); }, "e3ff9f48", "stlrh w3, [sp]");
+  check([](encoder &e) { e.load_exclusive(access::u16, false, reg::x3, reg::x5); }, "a37c5f48", "ldxrh w3, [x5]");
+  check([](encoder &e) { e.load_exclusive(access::u16, true, reg::x3, reg::x5); }, "a3fc5f48", "ldaxrh w3, [x5]");
+  check([](encoder &e) { e.store_exclusive(access::u16, false, reg::x14, reg::x3, reg::x5); }, "a37c0e48",
+        "stxrh w14, w3, [x5]");
+  check([](encoder &e) { e.store_exclusive(access::u16, true, reg::x14, reg::zr, reg::x5); }, "bffc0e48",
+        "stlxrh w14, wzr, [x5]");
+  check([](encoder &e) { e.compare_exchange(access::u16, true, true, reg::x3, reg::x4, reg::x5); }, "a4fce348",
+        "casalh w3, w4, [x5]");
+  check([](encoder &e) { e.load_acquire(access::w32, reg::x3, reg::x5); }, "a3fcdf88", "ldar w3, [x5]");
+  check([](encoder &e) { e.store_release(access::w32, reg::x3, reg::sp); }, "e3ff9f88", "stlr w3, [sp]");
+  check([](encoder &e) { e.load_exclusive(access::w32, false, reg::x3, reg::x5); }, "a37c5f88", "ldxr w3, [x5]");
+  check([](encoder &e) { e.load_exclusive(access::w32, true, reg::x3, reg::x5); }, "a3fc5f88", "ldaxr w3, [x5]");
+  check([](encoder &e) { e.store_exclusive(access::w32, false, reg::x14, reg::x3, reg::x5); }, "a37c0e88",
+        "stxr w14, w3, [x5]");
+  check([](encoder &e) { e.store_exclusive(access::w32, true, reg::x14, reg::zr, reg::x5); }, "bffc0e88",
+        "stlxr w14, wzr, [x5]");
+  check([](encoder &e) { e.compare_exchange(access::w32, true, true, reg::x3, reg::x4, reg::x5); }, "a4fce388",
+        "casal w3, w4, [x5]");
+  check([](encoder &e) { e.load_acquire(access::w64, reg::x3, reg::x5); }, "a3fcdfc8", "ldar x3, [x5]");
+  check([](encoder &e) { e.store_release(access::w64, reg::x3, reg::sp); }, "e3ff9fc8", "stlr x3, [sp]");
+  check([](encoder &e) { e.load_exclusive(access::w64, false, reg::x3, reg::x5); }, "a37c5fc8", "ldxr x3, [x5]");
+  check([](encoder &e) { e.load_exclusive(access::w64, true, reg::x3, reg::x5); }, "a3fc5fc8", "ldaxr x3, [x5]");
+  check([](encoder &e) { e.store_exclusive(access::w64, false, reg::x14, reg::x3, reg::x5); }, "a37c0ec8",
+        "stxr w14, x3, [x5]");
+  check([](encoder &e) { e.store_exclusive(access::w64, true, reg::x14, reg::zr, reg::x5); }, "bffc0ec8",
+        "stlxr w14, xzr, [x5]");
+  check([](encoder &e) { e.compare_exchange(access::w64, true, true, reg::x3, reg::x4, reg::x5); }, "a4fce3c8",
+        "casal x3, x4, [x5]");
+  check([](encoder &e) { e.atomic(atomic_op::add, access::w32, false, false, reg::x3, reg::x4, reg::x5); }, "a40023b8",
+        "ldadd w3, w4, [x5]");
+  check([](encoder &e) { e.atomic(atomic_op::clear, access::w32, false, false, reg::x3, reg::x4, reg::x5); },
+        "a41023b8", "ldclr w3, w4, [x5]");
+  check([](encoder &e) { e.atomic(atomic_op::eor, access::w32, false, false, reg::x3, reg::x4, reg::x5); }, "a42023b8",
+        "ldeor w3, w4, [x5]");
+  check([](encoder &e) { e.atomic(atomic_op::set, access::w32, false, false, reg::x3, reg::x4, reg::x5); }, "a43023b8",
+        "ldset w3, w4, [x5]");
+  check([](encoder &e) { e.atomic(atomic_op::smax, access::w32, false, false, reg::x3, reg::x4, reg::x5); }, "a44023b8",
+        "ldsmax w3, w4, [x5]");
+  check([](encoder &e) { e.atomic(atomic_op::smin, access::w32, false, false, reg::x3, reg::x4, reg::x5); }, "a45023b8",
+        "ldsmin w3, w4, [x5]");
+  check([](encoder &e) { e.atomic(atomic_op::umax, access::w32, false, false, reg::x3, reg::x4, reg::x5); }, "a46023b8",
+        "ldumax w3, w4, [x5]");
+  check([](encoder &e) { e.atomic(atomic_op::umin, access::w32, false, false, reg::x3, reg::x4, reg::x5); }, "a47023b8",
+        "ldumin w3, w4, [x5]");
+  check([](encoder &e) { e.atomic(atomic_op::swap, access::w32, false, false, reg::x3, reg::x4, reg::x5); }, "a48023b8",
+        "swp w3, w4, [x5]");
+  check([](encoder &e) { e.atomic(atomic_op::add, access::u8, true, false, reg::x3, reg::x4, reg::x5); }, "a400a338",
+        "ldaddab w3, w4, [x5]");
+  check([](encoder &e) { e.atomic(atomic_op::add, access::u16, false, true, reg::x3, reg::x4, reg::x5); }, "a4006378",
+        "ldaddlh w3, w4, [x5]");
+  check([](encoder &e) { e.atomic(atomic_op::add, access::w64, true, true, reg::x3, reg::x4, reg::x5); }, "a400e3f8",
+        "ldaddal x3, x4, [x5]");
+  check([](encoder &e) { e.compare_exchange(access::w32, true, false, reg::x3, reg::x4, reg::x5); }, "a47ce388",
+        "casa w3, w4, [x5]");
+  check([](encoder &e) { e.compare_exchange(access::w32, false, true, reg::x3, reg::x4, reg::x5); }, "a4fca388",
+        "casl w3, w4, [x5]");
+  check([](encoder &e) { e.barrier(false); }, "bf3b03d5", "dmb ish");
+  check([](encoder &e) { e.barrier(true); }, "bf3903d5", "dmb ishld");
+}
+
 } // namespace

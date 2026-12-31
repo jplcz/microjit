@@ -719,6 +719,10 @@ private:
       return try_simplify_ptradd(i, in);
     case opcode::load:
     case opcode::store:
+    case opcode::atomic_load:
+    case opcode::atomic_store:
+    case opcode::atomic_rmw:
+    case opcode::atomic_cmpxchg:
       simplify_access(i);
       return false;
     case opcode::detour:
@@ -1111,7 +1115,7 @@ private:
 
   void simplify_access(std::uint32_t i) noexcept {
     instruction in = f_.instructions_[i];
-    const std::uint32_t pointer = in.op == opcode::load ? 2U : 3U;
+    const std::uint32_t pointer = pointer_operand(in.op);
     if (in.flags.contains(attribute::has_slow) && word(in, std::size_t{pointer} + 1U) == true_) {
       in.flags.remove(attribute::has_slow);
       in.operand_count = static_cast<std::uint16_t>(pointer + 1U);
@@ -1231,6 +1235,16 @@ private:
       return try_reuse_store(i, in);
     case opcode::detour:
       forget(effects_[word(in, 2)]);
+      return {};
+    case opcode::atomic_load:
+    case opcode::atomic_store:
+    case opcode::atomic_rmw:
+    case opcode::atomic_cmpxchg:
+    case opcode::fence:
+      forget(writes_of(m_, f_, in, read_only_));
+      if (in.flags.contains(attribute::has_slow)) {
+        forget(effects_[word(in, first_target(in))]);
+      }
       return {};
     case opcode::stack_slot: // each is another one
       return {};
@@ -1512,8 +1526,8 @@ private:
     stack_.clear();
     for (std::uint32_t i = f_.blocks_[b].first; i != none; i = next(i)) {
       const opcode op = f_.instructions_[i].op;
-      const bool matters =
-          op == opcode::store || op == opcode::load || is_call(op) || op == opcode::guard || op == opcode::detour;
+      const bool matters = op == opcode::store || is_atomic(op) || op == opcode::fence || op == opcode::load ||
+                           is_call(op) || op == opcode::guard || op == opcode::detour;
       if (matters && !gone(i)) {
         RELOCO_RETURN_IF_ERROR(stack_.try_push_back(i));
       }
@@ -1527,6 +1541,9 @@ private:
         expect_if([&](const cell &each) { return ((reads >> each.where) & 1U) == 0U; });
       } else if (in.op == opcode::guard || in.op == opcode::detour || in.flags.contains(attribute::has_slow)) {
         pending_.clear(); // the function may end there, with the memory as it is
+      } else if (is_atomic(in.op) || in.op == opcode::fence) {
+        const std::uint64_t touched = touched_by_atomic(m_, f_, in);
+        expect_if([&](const cell &each) { return ((touched >> each.where) & 1U) == 0U; });
       } else if (in.op == opcode::load) {
         const cell at = cell_of(f_, in);
         expect_if([&](const cell &each) { return !may_touch(each, at); });
@@ -1772,10 +1789,8 @@ private:
       }
     }
     if (types_count_ < count) {
-      const std::size_t given = std::size_t{info.shape.first} + count;
-      const type result = info.shape.result_count > 0U ? m_.types_[given] : type::i32;
       const reloco::span<const type> parameters = reloco::span<const type>(types_).subspan(0, types_count_);
-      const reloco::array<type, 1> results{{result}};
+      const reloco::array<type, 2> results = detail::results_of(m_, info.shape);
       info.shape = RELOCO_TRY(
           m_.try_add_signature(parameters, reloco::span<const type>(results).subspan(0, info.shape.result_count)));
     }

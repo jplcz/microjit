@@ -93,8 +93,8 @@ inline std::vector<external_address> external_addresses() {
 }
 
 /// The program for @p seed. Every other one calls its externals by their addresses.
-inline std::string program_for(std::uint32_t seed) {
-  std::string text = random_program(seed).make();
+inline std::string program_for(std::uint32_t seed, bool long_atomics = false) {
+  std::string text = random_program(seed, long_atomics).make();
   if (seed % 2U == 0U) {
     return text;
   }

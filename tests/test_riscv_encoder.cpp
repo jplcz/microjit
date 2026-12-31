@@ -212,4 +212,59 @@ TEST_F(RiscvEncoder, RefusesUnboundLabel) {
   EXPECT_EQ(done.error(), reloco::error::invalid_argument);
 }
 
+TEST_F(RiscvEncoder, Atomics) {
+  check(
+      width::w64, [](encoder &e) { e.atomic(atomic_op::add, access::s32, false, false, reg::a0, reg::a1, reg::a2); },
+      "2f25b600", "amoadd.w a0, a1, (a2)");
+  check(
+      width::w64, [](encoder &e) { e.atomic(atomic_op::swap, access::s32, false, false, reg::a0, reg::a1, reg::a2); },
+      "2f25b608", "amoswap.w a0, a1, (a2)");
+  check(
+      width::w64, [](encoder &e) { e.atomic(atomic_op::xor_, access::s32, false, false, reg::a0, reg::a1, reg::a2); },
+      "2f25b620", "amoxor.w a0, a1, (a2)");
+  check(
+      width::w64, [](encoder &e) { e.atomic(atomic_op::or_, access::s32, false, false, reg::a0, reg::a1, reg::a2); },
+      "2f25b640", "amoor.w a0, a1, (a2)");
+  check(
+      width::w64, [](encoder &e) { e.atomic(atomic_op::and_, access::s32, false, false, reg::a0, reg::a1, reg::a2); },
+      "2f25b660", "amoand.w a0, a1, (a2)");
+  check(
+      width::w64, [](encoder &e) { e.atomic(atomic_op::min, access::s32, false, false, reg::a0, reg::a1, reg::a2); },
+      "2f25b680", "amomin.w a0, a1, (a2)");
+  check(
+      width::w64, [](encoder &e) { e.atomic(atomic_op::max, access::s32, false, false, reg::a0, reg::a1, reg::a2); },
+      "2f25b6a0", "amomax.w a0, a1, (a2)");
+  check(
+      width::w64, [](encoder &e) { e.atomic(atomic_op::minu, access::s32, false, false, reg::a0, reg::a1, reg::a2); },
+      "2f25b6c0", "amominu.w a0, a1, (a2)");
+  check(
+      width::w64, [](encoder &e) { e.atomic(atomic_op::maxu, access::s32, false, false, reg::a0, reg::a1, reg::a2); },
+      "2f25b6e0", "amomaxu.w a0, a1, (a2)");
+  check(
+      width::w64, [](encoder &e) { e.atomic(atomic_op::add, access::w64, true, false, reg::zero, reg::a1, reg::a2); },
+      "2f30b604", "amoadd.d.aq zero, a1, (a2)");
+  check(
+      width::w64, [](encoder &e) { e.atomic(atomic_op::add, access::w64, false, true, reg::a0, reg::a1, reg::a2); },
+      "2f35b602", "amoadd.d.rl a0, a1, (a2)");
+  check(
+      width::w64, [](encoder &e) { e.atomic(atomic_op::add, access::w64, true, true, reg::a0, reg::a1, reg::a2); },
+      "2f35b606", "amoadd.d.aqrl a0, a1, (a2)");
+  check(
+      width::w64, [](encoder &e) { e.load_reserved(access::s32, true, true, reg::t4, reg::t6); }, "afae0f16",
+      "lr.w.aqrl t4, (t6)");
+  check(
+      width::w64, [](encoder &e) { e.load_reserved(access::w64, true, false, reg::t4, reg::t6); }, "afbe0f14",
+      "lr.d.aq t4, (t6)");
+  check(
+      width::w64, [](encoder &e) { e.store_conditional(access::s32, true, reg::t3, reg::a1, reg::t6); }, "2faebf1a",
+      "sc.w.rl t3, a1, (t6)");
+  check(
+      width::w64, [](encoder &e) { e.store_conditional(access::w64, false, reg::t3, reg::a1, reg::t6); }, "2fbebf18",
+      "sc.d t3, a1, (t6)");
+  check(width::w64, [](encoder &e) { e.fence(2, 3); }, "0f003002", "fence r, rw");
+  check(width::w64, [](encoder &e) { e.fence(3, 1); }, "0f001003", "fence rw, w");
+  check(width::w64, [](encoder &e) { e.fence(3, 3); }, "0f003003", "fence rw, rw");
+  check(width::w64, [](encoder &e) { e.fence_tso(); }, "0f003083", "fence.tso");
+}
+
 } // namespace

@@ -15,8 +15,12 @@ MICROJIT_API reloco::optional<std::size_t> condition_operand(const ir::instructi
     return std::size_t{0};
   case ir::opcode::load:
   case ir::opcode::store:
+  case ir::opcode::atomic_load:
+  case ir::opcode::atomic_store:
+  case ir::opcode::atomic_rmw:
+  case ir::opcode::atomic_cmpxchg:
     if (in.flags.contains(ir::attribute::has_slow)) {
-      return std::size_t{in.op == ir::opcode::load ? 3U : 4U};
+      return ir::pointer_operand(in.op) + std::size_t{1};
     }
     return reloco::nullopt;
   default:
@@ -37,7 +41,9 @@ MICROJIT_API reloco::result<void> selection::try_count(const ir::function &f) no
     for (std::uint32_t i = b.first; i != none; i = f.instructions()[i].next) {
       const ir::instruction in = f.instructions()[i];
       writes_before_[i] = writes;
-      const bool may_write = in.op == ir::opcode::store || ir::is_call(in.op) || in.op == ir::opcode::detour ||
+      // No load is done after an atomic access or a fence that was before it.
+      const bool may_write = in.op == ir::opcode::store || ir::is_atomic(in.op) || in.op == ir::opcode::fence ||
+                             ir::is_call(in.op) || in.op == ir::opcode::detour ||
                              in.flags.contains(ir::attribute::has_slow);
       writes += may_write ? 1U : 0U;
       ir::visit_operands(f, in, [&](ir::value v) { ++uses_[v.index]; }, [](ir::block, std::uint32_t) {});
@@ -223,7 +229,8 @@ MICROJIT_API std::uint32_t selection::next_done(const ir::function &f, std::uint
 MICROJIT_API bool selection::stays_in_flags(const ir::function &f, std::uint32_t i) const noexcept {
   const ir::instruction in = f.instructions()[i];
   const bool carries = in.op == ir::opcode::add_carry || in.op == ir::opcode::sub_borrow;
-  if (in.of != ir::type::i32 || (!carries && in.op != ir::opcode::overflow)) {
+  const bool exchanged = in.op == ir::opcode::atomic_cmpxchg && !in.flags.contains(ir::attribute::has_slow);
+  if (!exchanged && (in.of != ir::type::i32 || (!carries && in.op != ir::opcode::overflow))) {
     return false;
   }
   const std::uint32_t flag = in.first_result + 1U;

@@ -438,4 +438,38 @@ TEST_F(IrInterpreter, DeviceOfTheDocument) {
   }
 }
 
+TEST_F(IrInterpreter, Atomics) {
+  std::vector<std::uint32_t> memory{5, 7};
+  const std::uint64_t at = address(memory.data());
+  const std::string start = "profile kernel.1 region @m func @f(%p: ptr, %c: i1) -> (i32, i32, i1) {\n^e:\n";
+  const auto f = [&](const std::string &body, const numbers &arguments) {
+    const std::string text = start + body;
+    return run(text, arguments);
+  };
+  EXPECT_EQ(
+      f("%a = atomic_rmw.add.i32 @m, 3, %p, relaxed %b = atomic_load.i32 @m, %p, seq_cst ret %a, %b, 0 }", {at, 1}),
+      (numbers{5, 8, 0}));
+  EXPECT_EQ(f("%a, %d = atomic_cmpxchg.i32 @m, 7, 9, %p + 4, acq_rel ret %a, 0, %d }", {at, 1}), (numbers{7, 0, 1}));
+  EXPECT_EQ(memory.at(1), 9U);
+  EXPECT_EQ(f("%a, %d = atomic_cmpxchg.i32 @m, 7, 1, %p + 4, acq_rel ret %a, 0, %d }", {at, 1}), (numbers{9, 0, 0}));
+  EXPECT_EQ(memory.at(1), 9U);
+  // Neither the memory nor the pointer is used where the engine is asked.
+  const std::string asks = start + "%a, %d = atomic_cmpxchg.i32 @m, 9, 1, %p, relaxed, when %c, else ^s(4)\n"
+                                   "%b = atomic_rmw.xor.i32 @m, 1, %p, relaxed, when %c, else ^t()\n"
+                                   "atomic_store.i32 @m, 1, %p, seq_cst, when %c, else ^u() ret %a, %b, %d\n"
+                                   "slow ^s(%x: i32) -> (i32, i1): resume %x, 1\n"
+                                   "slow ^t() -> i32: resume 6\nslow ^u(): resume }";
+  EXPECT_EQ(run(asks, {0, 0}), (numbers{4, 6, 1}));
+  EXPECT_EQ(memory, (std::vector<std::uint32_t>{8, 9}));
+  // An address that is no multiple of the size is a mistake that is found.
+  const module m = parsed("profile kernel.1 region @m func @f(%p: ptr) -> i32 { ^e: %a = atomic_load.i32 @m, %p, "
+                          "relaxed ret %a }");
+  interpreter machine(m, no_externals, reloco::default_allocator());
+  numbers results(1);
+  const numbers odd{at + 2U};
+  const auto end = machine.try_call(m.find("f").value(), odd, results, 100);
+  ASSERT_FALSE(end.has_value());
+  EXPECT_EQ(end.error(), reloco::error::invalid_argument);
+}
+
 } // namespace

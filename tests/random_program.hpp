@@ -29,10 +29,13 @@ inline constexpr std::size_t memory_size = 352;
 
 class random_program {
 public:
-  explicit random_program(std::uint32_t seed) : random_(seed) {}
+  /// With @p long_atomics, there are atomic accesses of i64, too, which only targets with 64 bits have.
+  explicit random_program(std::uint32_t seed, bool long_atomics = false) : random_(seed), long_atomics_(long_atomics) {}
 
   std::string make() {
-    text_ = "profile kernel.1\nregion @m\nregion @ctx private\nregion @rom readonly\nregion @s\n"
+    atomics_ = one_in(2);
+    text_ = std::string("profile kernel.1") + (long_atomics_ ? " + atomic_long" : "") +
+            "\nregion @m\nregion @ctx private\nregion @rom readonly\nregion @s\n"
             "external @mix(i32, i64) -> i64 pure\n"
             "external @many(i64, i32, i16, i8, i1, i64, i64, i32, i64) -> (i64, i32) pure\n"
             "external @touch(ptr, i32) -> i1 reads(@m) writes(@m)\n"
@@ -258,7 +261,65 @@ private:
     }
   }
 
+  /// Atomic accesses, of which each is alone here, so that they have one possible result.
+  void atomic_access(bool may_enter_slow) {
+    const std::vector<std::string> sizes{"i8", "i16", "i32", "i64"};
+    const std::uint32_t size = below(long_atomics_ ? 4 : 3);
+    const std::string type = sizes.at(size);
+    const std::string multiple = std::to_string(below(17U >> size) << size);
+    std::string at;
+    if (one_in(12)) {
+      at = "@ctx, %p + 264";                  // it is private, but this is allowed
+    } else if (may_enter_slow && one_in(3)) { // others do not see it
+      at = "@s, %local + " + multiple;
+    } else {
+      const std::string index = fresh();
+      const std::string pointer = fresh();
+      line(index + " = and.i32 $i32, 0xe8");
+      line(pointer + " = ptradd %p, " + index);
+      at = "@m, " + pointer + " + " + multiple;
+    }
+    const std::vector<std::string> orders{"relaxed", "acquire", "release", "acq_rel", "seq_cst"};
+    const std::vector<std::string> changes{"add", "and", "or", "xor", "xchg", "umin", "umax", "smin", "smax"};
+    const std::size_t order = below(3);
+    const std::string some = any(orders);
+    std::string slow;
+    if (may_enter_slow && one_in(4)) {
+      slow = ", when $i1, else ";
+    }
+    const std::string gives = slow.empty() ? "" : slow + "^slow_" + type + "($i64, $i32)";
+    switch (below(6)) {
+    case 0:
+      return define(type, "atomic_load." + type + " " + at + ", " + orders.at(order == 2U ? 4U : order) + gives);
+    case 1:
+      return line("atomic_store." + type + " " + at.substr(0, at.find(' ')) + " $" + type +
+                  at.substr(at.find(' ') - 1U) + ", " + orders.at(order * 2U) +
+                  (slow.empty() ? "" : slow + "^slow_store($i8)"));
+    case 2: {
+      const std::size_t which = 1U + below(4);
+      return line("fence " + orders.at(which));
+    }
+    case 3: {
+      const std::string expected = fresh();
+      line(expected + " = " +
+           (one_in(4) ? "atomic_load." + type + " " + at + ", relaxed" : "or." + type + " $" + type + ", 0"));
+      return define(type, "i1",
+                    "atomic_cmpxchg." + type + " " + at.substr(0, at.find(' ')) + " " + expected + ", $" + type +
+                        at.substr(at.find(' ') - 1U) + ", " + some +
+                        (slow.empty() || type != "i32" ? "" : slow + "^slow_exchange($i64)"));
+    }
+    default: {
+      const std::string change = any(changes);
+      return define(type, "atomic_rmw." + change + "." + type + " " + at.substr(0, at.find(' ')) + " $" + type +
+                              at.substr(at.find(' ') - 1U) + ", " + some + gives);
+    }
+    }
+  }
+
   void operation(unsigned function, bool may_enter_slow) {
+    if (atomics_ && one_in(8)) {
+      return atomic_access(may_enter_slow);
+    }
     if (may_enter_slow && one_in(9)) {
       const std::string type = integer_type();
       return local_access(type == "i1" ? "i16" : type);
@@ -606,6 +667,11 @@ private:
     }
     values_ = own;
     text_ += "slow ";
+    parameters_with_result("^slow_exchange", {"i64"}, "(i32, i1)");
+    rare(index);
+    line("resume $i32, $i1");
+    values_ = own;
+    text_ += "slow ";
     parameters("^slow_store", {"i8"});
     rare(index);
     line("resume");
@@ -643,6 +709,8 @@ private:
   pool values_;
   unsigned next_ = 0;
   unsigned functions_ = 0;
+  bool long_atomics_;
+  bool atomics_ = false; ///< Not all have them, because they are in the way of what optimizers do.
   const std::vector<std::string> types_{"i1", "i8", "i16", "i32", "i64"};
 };
 

@@ -355,8 +355,10 @@ private:
       const effects touched = m_.symbols_[f_.operands(in)[0]].touches;
       found.reads = homes_in(touched.reads & home_regions_);
       found.writes = homes_in(touched.writes & home_regions_);
-    } else if (in.op == opcode::load) {
+    } else if (in.op == opcode::load || in.op == opcode::atomic_load) {
       found.reads = homes_at(cell_of(f_, in));
+    } else if (is_atomic(in.op)) {
+      found.writes = homes_at(cell_of(f_, in)); // which also stores them before
     } else if (in.op == opcode::store) {
       found.writes = homes_at(cell_of(f_, in));
     } else if (in.op == opcode::resume) {
@@ -755,8 +757,7 @@ private:
     for (std::uint32_t n = first_kept_[b]; n != none; n = needs_[n].next_kept) {
       RELOCO_RETURN_IF_ERROR(try_replace(table_.cells[needs_[n].cell].entered, b));
     }
-    const std::size_t given = std::size_t{info.shape.first} + old_count;
-    const reloco::array<type, 1> results{{info.shape.result_count > 0U ? m_.types_[given] : type::i32}};
+    const reloco::array<type, 2> results = detail::results_of(m_, info.shape);
     const auto shape =
         m_.try_add_signature(types_, reloco::span<const type>(results).subspan(0, info.shape.result_count));
     if (!shape) {

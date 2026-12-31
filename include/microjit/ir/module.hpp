@@ -64,14 +64,19 @@ enum class opcode : std::uint8_t {
   zext,       ///< `of` is the type of the result, here and in the next two.
   sext,
   trunc,
-  ptrtoint,           ///< `of` is the type of the result: the address, cut or zero-extended to it.
-  inttoptr,           ///< `of` is the type of the operand, which is cut or zero-extended to an address.
-  ptradd,             ///< pointer, index; the index is zero-extended.
-  ptradd_s,           ///< The same, sign-extended.
-  stack_slot,         ///< size, alignment; gives the address. Only in the entry block.
-  load,               ///< region, offset, pointer; with `has_slow` also condition, target.
-  store,              ///< region, offset, value, pointer; with `has_slow` also condition, target.
-  detour,             ///< condition, value, target.
+  ptrtoint,       ///< `of` is the type of the result: the address, cut or zero-extended to it.
+  inttoptr,       ///< `of` is the type of the operand, which is cut or zero-extended to an address.
+  ptradd,         ///< pointer, index; the index is zero-extended.
+  ptradd_s,       ///< The same, sign-extended.
+  stack_slot,     ///< size, alignment; gives the address. Only in the entry block.
+  load,           ///< region, offset, pointer; with `has_slow` also condition, target.
+  store,          ///< region, offset, value, pointer; with `has_slow` also condition, target.
+  detour,         ///< condition, value, target.
+  atomic_load,    ///< As `load`. This and the next four: `sub` has the `memory_order`, see `order_of`.
+  atomic_store,   ///< As `store`.
+  atomic_rmw,     ///< The same, and gives what was there. `sub` also has the `atomic_op`.
+  atomic_cmpxchg, ///< region, offset, expected, wanted, pointer; with `has_slow` also condition, target.
+  fence,
   call,               ///< symbol, arguments.
   call_indirect,      ///< The same, and last the address; it is called as the symbol would be.
   guard,              ///< condition, target.
@@ -97,6 +102,29 @@ enum class opcode : std::uint8_t {
 [[nodiscard]] constexpr bool is_indirect(opcode op) noexcept {
   return op == opcode::call_indirect || op == opcode::tail_call_indirect;
 }
+
+[[nodiscard]] constexpr bool is_atomic(opcode op) noexcept {
+  return op >= opcode::atomic_load && op <= opcode::atomic_cmpxchg;
+}
+/** @brief It names a region and an address, and may have a slow block. */
+[[nodiscard]] constexpr bool is_access(opcode op) noexcept {
+  return op == opcode::load || op == opcode::store || is_atomic(op);
+}
+/** @brief The operand of an access that is the pointer. The values it takes are between the second operand and this. */
+[[nodiscard]] constexpr std::uint32_t pointer_operand(opcode op) noexcept {
+  return op == opcode::load || op == opcode::atomic_load ? 2U : op == opcode::atomic_cmpxchg ? 4U : 3U;
+}
+
+/** @brief What `atomic_rmw` does with the memory and its operand, as the `int_op` of that name; `xchg` stores it. */
+enum class atomic_op : std::uint8_t { add, and_, or_, xor_, xchg, umin, umax, smin, smax };
+
+/** @brief What other threads see of the accesses before and after an atomic one, as in C++. */
+enum class memory_order : std::uint8_t { relaxed, acquire, release, acq_rel, seq_cst };
+
+[[nodiscard]] constexpr bool acquires(memory_order o) noexcept {
+  return o == memory_order::acquire || o >= memory_order::acq_rel;
+}
+[[nodiscard]] constexpr bool releases(memory_order o) noexcept { return o >= memory_order::release; }
 
 /** @brief Limits of a `stack_slot`. */
 inline constexpr std::uint32_t most_slot_size = std::uint32_t{1} << 20U;
@@ -139,6 +167,17 @@ struct instruction {
   std::uint32_t next = handle<void>::none;
   std::uint32_t parent = 0; ///< The block.
 };
+
+/** @brief `instruction::sub` of an atomic access or a `fence`. */
+[[nodiscard]] constexpr std::uint8_t atomic_sub(memory_order order, atomic_op op = atomic_op::add) noexcept {
+  return static_cast<std::uint8_t>(static_cast<unsigned>(order) << 4U | static_cast<unsigned>(op));
+}
+[[nodiscard]] constexpr memory_order order_of(const instruction &in) noexcept {
+  return static_cast<memory_order>(in.sub >> 4U);
+}
+[[nodiscard]] constexpr atomic_op atomic_op_of(const instruction &in) noexcept {
+  return static_cast<atomic_op>(in.sub & 0xFU);
+}
 
 /** @brief How many arguments a call or tail call passes. They start at its operand 1. */
 [[nodiscard]] constexpr std::uint32_t argument_count(const instruction &in) noexcept {
@@ -395,7 +434,7 @@ namespace detail {
 /** @brief What the load or store @p in accesses. */
 [[nodiscard]] inline cell cell_of(const function &f, const instruction &in) noexcept {
   const reloco::span<const std::uint32_t> words = f.operands(in);
-  return cell{words[0], words[in.op == opcode::load ? 2U : 3U], static_cast<std::int32_t>(words[1]), in.of,
+  return cell{words[0], words[pointer_operand(in.op)], static_cast<std::int32_t>(words[1]), in.of,
               in.flags & (attribute::little | attribute::big)};
 }
 } // namespace detail
@@ -485,6 +524,16 @@ private:
 
 namespace detail {
 
+/** @brief The types of the results of a slow block, which has at most two, apart from the list that grows. */
+[[nodiscard]] inline reloco::array<type, 2> results_of(const module &m, const signature &shape) noexcept {
+  reloco::array<type, 2> copied{{type::i32, type::i32}};
+  const reloco::span<const type> given = m.results(shape);
+  for (std::size_t k = 0; k < given.size() && k < copied.size(); ++k) {
+    copied[k] = given[k];
+  }
+  return copied;
+}
+
 /** @brief Goes through the operands of one instruction in order. */
 template <class OnValue, class OnTarget> class RELOCO_POINTER operand_walker {
 public:
@@ -530,8 +579,12 @@ void visit_operand_places(reloco::span<const std::uint32_t> words, const instruc
   switch (in.op) {
   case opcode::load:
   case opcode::store:
+  case opcode::atomic_load:
+  case opcode::atomic_store:
+  case opcode::atomic_rmw:
+  case opcode::atomic_cmpxchg:
     walk.skip(2);
-    walk.values(in.op == opcode::load ? 1U : 2U);
+    walk.values(pointer_operand(in.op) - 1U);
     if (in.flags.contains(attribute::has_slow)) {
       walk.values(1);
       walk.target();

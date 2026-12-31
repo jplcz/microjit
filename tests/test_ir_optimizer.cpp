@@ -729,7 +729,7 @@ TEST_F(IrOptimizer, RandomPrograms) {
   std::size_t after = 0;
   for (std::uint32_t i = 0; i < chosen.count; ++i) {
     const std::uint32_t seed = chosen.first + i;
-    const std::string text = microjit_test::program_for(seed);
+    const std::string text = microjit_test::program_for(seed, true);
     const ir::module m = parsed(text);
     ir::module better = parsed(text);
     ir::optimizer_options options;
@@ -757,6 +757,31 @@ TEST_F(IrOptimizer, RandomPrograms) {
   EXPECT_LT(after, before);
   RecordProperty("instructions_before", std::to_string(before));
   RecordProperty("instructions_after", std::to_string(after));
+}
+
+TEST_F(IrOptimizer, Atomics) {
+  const auto same = [](const std::string &body) { expect_body(body, body); };
+  // Nothing is known afterwards of memory that others may change, and nothing moves across.
+  same("%1 = load.i32 @m, %p %2 = atomic_load.i32 @m, %p + 8, acquire %3 = load.i32 @m, %p %4 = add.i32 %1, %3 "
+       "%5 = add.i32 %4, %2 ret %5");
+  same("store.i32 @m, %a, %p fence release store.i32 @m, %b, %p ret 0");
+  same("store.i32 @ctx, %a, %p atomic_store.i32 @m, 1, %p + 4, release store.i32 @ctx, %b, %p ret 0");
+  same("%1 = atomic_load.i32 @m, %p, relaxed %2 = atomic_load.i32 @m, %p, relaxed %3 = sub.i32 %1, %2 ret %3");
+  same("atomic_store.i32 @m, 1, %p, relaxed atomic_store.i32 @m, 2, %p, relaxed ret 0");
+  // But of memory that nobody else sees, and of what never changes.
+  expect_body("store.i32 @own, %a, %p + 8 fence seq_cst %1 = load.i32 @own, %p + 8 ret %1",
+              "store.i32 @own, %a, %p + 8 fence seq_cst ret %a");
+  expect_body("%1 = load.i32 @rom, %p + 8 %2 = atomic_rmw.add.i32 @m, 1, %p, seq_cst %3 = load.i32 @rom, %p + 8 "
+              "%4 = sub.i32 %1, %3 %5 = add.i32 %4, %2 ret %5",
+              "%2 = atomic_rmw.add.i32 @m, 1, %p, seq_cst ret %2");
+  // A slow block that loses a parameter keeps both results.
+  expect_body("%1, %2 = atomic_cmpxchg.i32 @m, %a, %b, %p, seq_cst, when %c, else ^s(%a) %3 = select.i32 %2, %1, 0 "
+              "ret %3 slow ^s(%x: i32) -> (i32, i1): resume 1, 1",
+              "%1, %2 = atomic_cmpxchg.i32 @m, %a, %b, %p, seq_cst, when %c, else ^s() %3 = select.i32 %2, %1, 0 "
+              "ret %3 slow ^s() -> (i32, i1): resume 1, 1");
+  // The engine is not asked if the condition is known.
+  expect_body("%1 = atomic_rmw.add.i32 @m, 1, %p, seq_cst, when 1, else ^s() ret %1 slow ^s() -> i32: resume 1",
+              "%1 = atomic_rmw.add.i32 @m, 1, %p, seq_cst ret %1");
 }
 
 } // namespace

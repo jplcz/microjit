@@ -413,4 +413,29 @@ TEST_F(IrLowerLong, RandomPrograms) {
   }
 }
 
+TEST_F(IrLowerLong, Atomics) {
+  const ir::module before = parsed("profile kernel.1 region @m func @f(%p: ptr, %v: i64) -> i64 {\n"
+                                   "^e: %t = trunc.i32 %v %a, %d = atomic_cmpxchg.i32 @m, 5, %t, %p, seq_cst\n"
+                                   "fence seq_cst %b = atomic_rmw.add.i8 @m, 1, %p + 4, relaxed\n"
+                                   "%x = zext.i64 %a %y = zext.i64 %b %z = add.i64 %x, %y ret %z }");
+  const ir::module m = lowered(before);
+  std::vector<std::uint32_t> memory{5, 0xFF};
+  EXPECT_EQ(call(before, m, "f", {microjit_test::address(memory.data()), 0x100000007U}), numbers{0x104});
+  EXPECT_EQ(memory, (std::vector<std::uint32_t>{7, 0}));
+  // Halves cannot be accessed at once.
+  const ir::module wide = parsed("profile kernel.1 + atomic_long region @m func @f(%p: ptr) -> i64 {\n"
+                                 "^e: br ^x ^x: %a = atomic_load.i64 @m, %p, relaxed ret %a }");
+  const auto made = ir::try_lower_long(wide, reloco::default_allocator());
+  ASSERT_FALSE(made.has_value());
+  EXPECT_EQ(made.error().code, reloco::error::unsupported_operation);
+  EXPECT_STREQ(made.error().message, "an atomic access of i64 needs a target with 64 bits");
+}
+
+// Nothing enters this block, but it is allowed.
+TEST_F(IrLowerLong, SlowBlockWithTwoResults) {
+  const ir::module m = lowered(parsed("profile kernel.1 func @f() -> i32 { ^e: ret 1\n"
+                                      "slow ^s(%a: i64) -> (i32, i64): resume 1, %a }"));
+  EXPECT_FALSE(has_long(m));
+}
+
 } // namespace

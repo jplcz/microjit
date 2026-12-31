@@ -35,6 +35,10 @@ inline constexpr reg work_3 = reg::t4;
 inline constexpr reg work_4 = reg::t3;
 inline constexpr reg far_base = reg::t2; ///< Only for reaching what is far from sp.
 
+// In a function with atomic changes of less than a word, these are not either. Nothing else uses them.
+inline constexpr reg loop_work = reg::t1;
+inline constexpr reg loop_work_2 = reg::t0;
+
 inline constexpr std::uint32_t passed_in_registers = 8;
 inline constexpr reloco::array<std::uint8_t, passed_in_registers> argument_numbers{{10, 11, 12, 13, 14, 15, 16, 17}};
 /** t0, t1 and a0 to a7; s1 to s11. */
@@ -1175,6 +1179,238 @@ private:
     }
   }
 
+  // --- Atomics ---
+
+  [[nodiscard]] register_file registers() const noexcept {
+    constexpr std::uint32_t taken = 1U << static_cast<unsigned>(loop_work) | 1U << static_cast<unsigned>(loop_work_2);
+    return registers_without(taken, [&](const ir::instruction &in) {
+      return (in.op == opcode::atomic_cmpxchg || in.op == opcode::atomic_rmw) && bits_of(in.of) < 32U;
+    });
+  }
+
+  void atomic(const ir::instruction &in) noexcept {
+    if (!options_.a) {
+      refuse("atomic accesses need the extension A");
+      return;
+    }
+    const std::uint32_t pointer_at = ir::pointer_operand(in.op);
+    const bool has_slow = in.flags.contains(ir::attribute::has_slow);
+    label back{};
+    if (has_slow) {
+      const truth fast = condition(word(in, pointer_at + 1U));
+      back = detour_unless(fast, pointer_at + 2U);
+    }
+    switch (in.op) {
+    case opcode::atomic_load:
+      atomic_load(in);
+      break;
+    case opcode::atomic_store:
+      atomic_store(in);
+      break;
+    case opcode::atomic_rmw:
+      atomic_change(in);
+      break;
+    default:
+      atomic_exchange(in);
+      break;
+    }
+    if (has_slow) {
+      e_.bind(back);
+    }
+  }
+
+  static constexpr unsigned load_bit = 2;
+  static constexpr unsigned store_bit = 1;
+
+  void fence(ir::memory_order order) noexcept {
+    switch (order) {
+    case ir::memory_order::acquire:
+      return e_.fence(load_bit, load_bit | store_bit);
+    case ir::memory_order::release:
+      return e_.fence(load_bit | store_bit, store_bit);
+    case ir::memory_order::acq_rel:
+      return e_.fence_tso();
+    default:
+      return e_.fence(load_bit | store_bit, load_bit | store_bit);
+    }
+  }
+  void fence_if(bool needed, ir::memory_order order) noexcept {
+    if (needed) {
+      fence(order);
+    }
+  }
+
+  void atomic_load(const ir::instruction &in) noexcept {
+    const ir::memory_order order = ir::order_of(in);
+    const place to = result(in);
+    const reg x = last_register(to);
+    const reg pointer = in_some_register(operand(in, 2), work);
+    const address at = reach(pointer, static_cast<std::int32_t>(word(in, 1)), work_2);
+    fence_if(order == ir::memory_order::seq_cst, order);
+    e_.load(access_of(in.of), x, at.base, at.offset);
+    fence_if(ir::acquires(order), ir::memory_order::acquire);
+    copy(to, in_register(x));
+  }
+  void atomic_store(const ir::instruction &in) noexcept {
+    const ir::memory_order order = ir::order_of(in);
+    const reg x = in_some_register(operand(in, 2), work_3);
+    const reg pointer = in_some_register(operand(in, 3), work);
+    const address at = reach(pointer, static_cast<std::int32_t>(word(in, 1)), work_2);
+    fence_if(ir::releases(order), ir::memory_order::release);
+    e_.store(access_of(in.of), x, at.base, at.offset);
+    fence_if(order == ir::memory_order::seq_cst, order); // as compilers do, for loads without a fence before them
+  }
+
+  /** @brief A register with the address of the memory. May change `work` and `work_2`. */
+  [[nodiscard]] reg atomic_place(const ir::instruction &in) noexcept {
+    const reg pointer = in_some_register(operand(in, ir::pointer_operand(in.op)), work);
+    const address at = reach(pointer, static_cast<std::int32_t>(word(in, 1)), work_2);
+    if (at.offset == 0) {
+      return at.base;
+    }
+    e_.alu(op_imm::add, work, at.base, at.offset);
+    return work;
+  }
+
+  void atomic_change(const ir::instruction &in) noexcept {
+    if (bits_of(in.of) < 32U) {
+      small_change(in);
+      return;
+    }
+    const ir::memory_order order = ir::order_of(in);
+    const reg at = atomic_place(in);
+    const reg by = in_some_register(operand(in, 2), work_2);
+    if (chosen_.uses(in.first_result) == 0U) {
+      e_.atomic(name_of(ir::atomic_op_of(in)), access_of(in.of), ir::acquires(order), ir::releases(order), reg::zero,
+                by, at);
+      return;
+    }
+    const place to = result(in);
+    const reg x = last_register(to);
+    e_.atomic(name_of(ir::atomic_op_of(in)), access_of(in.of), ir::acquires(order), ir::releases(order), x, by, at);
+    copy(to, in_register(x));
+  }
+  [[nodiscard]] static constexpr arch::riscv::atomic_op name_of(ir::atomic_op op) noexcept {
+    using arch::riscv::atomic_op;
+    constexpr reloco::array<atomic_op, 9> names{{atomic_op::add, atomic_op::and_, atomic_op::or_, atomic_op::xor_,
+                                                 atomic_op::swap, atomic_op::minu, atomic_op::maxu, atomic_op::min,
+                                                 atomic_op::max}};
+    return names[static_cast<std::size_t>(op)];
+  }
+
+  void atomic_exchange(const ir::instruction &in) noexcept {
+    if (bits_of(in.of) < 32U) {
+      small_exchange(in);
+      return;
+    }
+    const ir::memory_order order = ir::order_of(in);
+    const access how = access_of(in.of);
+    const reg at = atomic_place(in);
+    const reg expected = in_some_register(operand(in, 2), work_2);
+    const reg wanted = in_some_register(operand(in, 3), far_base); // the last one that may be far from sp
+    const label again = e_.new_label();
+    const label done = e_.new_label();
+    e_.bind(again);
+    e_.load_reserved(how, ir::acquires(order), order == ir::memory_order::seq_cst, work_3, at);
+    e_.branch_over(cond::not_equal, work_3, expected, done);
+    e_.store_conditional(how, ir::releases(order), work_4, wanted, at);
+    e_.branch(cond::not_equal, work_4, reg::zero, again);
+    e_.bind(done);
+    exchanged(in, work_3, expected);
+  }
+  /** @brief It was stored if what was there is what was expected. */
+  void exchanged(const ir::instruction &in, reg old, reg expected) noexcept {
+    if (wants_flag(in)) {
+      e_.alu(op::xor_, work, old, expected);
+      e_.alu(op_imm::sltu, work, work, 1);
+    }
+    two_results(in, old, work);
+  }
+
+  // There are only atomic accesses of whole words. For less, `work` is the address of the word, `work_2` how far the
+  // part is from its lowest bit, `work_3` the word, and `work_4` the part. Of the loop, the CPU only promises that it
+  // ends if it has at most 16 simple instructions.
+
+  void find_part(const ir::instruction &in) noexcept {
+    const reg at = atomic_place(in);
+    e_.alu(op_imm::and_, work_2, at, 3);
+    e_.shift(shift_op::sll, work_2, work_2, 3);
+    e_.alu(op_imm::and_, work, at, -4);
+  }
+  void load_part(const ir::instruction &in) noexcept {
+    const ir::memory_order order = ir::order_of(in);
+    e_.load_reserved(access::s32, ir::acquires(order), order == ir::memory_order::seq_cst, work_3, work);
+    e_.alu(op::srl, work_4, work_3, work_2);
+    cut(in.of, work_4, work_4);
+  }
+  /** @brief Stores the word, in which the bits of `far_base` are changed in the part. */
+  void store_part(const ir::instruction &in, label again) noexcept {
+    e_.alu(op::sll, far_base, far_base, work_2);
+    e_.alu(op::xor_, far_base, far_base, work_3);
+    e_.store_conditional(access::s32, ir::releases(ir::order_of(in)), far_base, far_base, work);
+    e_.branch(cond::not_equal, far_base, reg::zero, again);
+  }
+
+  void small_change(const ir::instruction &in) noexcept {
+    const ir::atomic_op op = ir::atomic_op_of(in);
+    const bool is_signed = op == ir::atomic_op::smin || op == ir::atomic_op::smax;
+    find_part(in);
+    const reg by = with_sign_if(is_signed, in.of, operand(in, 2), loop_work);
+    const label again = e_.new_label();
+    e_.bind(again);
+    load_part(in);
+    change(in, by);
+    e_.alu(op::xor_, far_base, far_base, work_4);
+    cut(in.of, far_base, far_base);
+    store_part(in, again);
+    copy(result(in), in_register(work_4));
+  }
+  /** @brief `far_base` becomes what to store in the part `work_4`. Bits above do not matter. */
+  void change(const ir::instruction &in, reg by) noexcept {
+    const ir::atomic_op op = ir::atomic_op_of(in);
+    switch (op) {
+    case ir::atomic_op::add:
+      return e_.alu(rv::op::add, far_base, work_4, by);
+    case ir::atomic_op::and_:
+      return e_.alu(rv::op::and_, far_base, work_4, by);
+    case ir::atomic_op::or_:
+      return e_.alu(rv::op::or_, far_base, work_4, by);
+    case ir::atomic_op::xor_:
+      return e_.alu(rv::op::xor_, far_base, work_4, by);
+    case ir::atomic_op::xchg:
+      return e_.move(far_base, by);
+    default:
+      break;
+    }
+    const bool is_signed = op == ir::atomic_op::smin || op == ir::atomic_op::smax;
+    const bool least = op == ir::atomic_op::smin || op == ir::atomic_op::umin;
+    if (is_signed) {
+      extend_sign(in.of, far_base, work_4);
+    } else {
+      e_.move(far_base, work_4);
+    }
+    const label stays = e_.new_label();
+    e_.branch_over(is_signed ? cond::greater_equal : cond::above_equal, least ? by : far_base, least ? far_base : by,
+                   stays);
+    e_.move(far_base, by);
+    e_.bind(stays);
+  }
+
+  void small_exchange(const ir::instruction &in) noexcept {
+    find_part(in);
+    const reg expected = in_some_register(operand(in, 2), loop_work);
+    const reg wanted = in_some_register(operand(in, 3), loop_work_2);
+    const label again = e_.new_label();
+    const label done = e_.new_label();
+    e_.bind(again);
+    load_part(in);
+    e_.branch_over(cond::not_equal, work_4, expected, done);
+    e_.alu(op::xor_, far_base, expected, wanted);
+    store_part(in, again);
+    e_.bind(done);
+    exchanged(in, work_4, expected);
+  }
+
   // --- What generator_base asks for ---
 
   void jump_if(truth t, label l) noexcept { e_.branch(t.c, t.a, t.b, l); }
@@ -1386,6 +1622,13 @@ private:
     case opcode::ptradd:
     case opcode::ptradd_s:
       return pointer(in);
+    case opcode::atomic_load:
+    case opcode::atomic_store:
+    case opcode::atomic_rmw:
+    case opcode::atomic_cmpxchg:
+      return atomic(in);
+    case opcode::fence:
+      return fence(ir::order_of(in));
     case opcode::load:
     case opcode::store:
       return memory_access(in);

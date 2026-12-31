@@ -264,4 +264,17 @@ TEST_F(ThumbEncoder, RefusesUnboundLabel) {
   EXPECT_EQ(done.error(), reloco::error::invalid_argument);
 }
 
+TEST_F(ThumbEncoder, Atomics) {
+  check([](encoder &e) { e.load_exclusive(access::u8, reg::r3, reg::r9); }, "d9e84f3f", "ldrexb r3, [r9]");
+  check([](encoder &e) { e.store_exclusive(access::u8, reg::r2, reg::r1, reg::r12); }, "cce8421f",
+        "strexb r2, r1, [r12]");
+  check([](encoder &e) { e.load_exclusive(access::u16, reg::r3, reg::r9); }, "d9e85f3f", "ldrexh r3, [r9]");
+  check([](encoder &e) { e.store_exclusive(access::u16, reg::r2, reg::r1, reg::r12); }, "cce8521f",
+        "strexh r2, r1, [r12]");
+  check([](encoder &e) { e.load_exclusive(access::w32, reg::r3, reg::r9); }, "59e8003f", "ldrex r3, [r9]");
+  check([](encoder &e) { e.store_exclusive(access::w32, reg::r2, reg::r1, reg::r12); }, "4ce80012",
+        "strex r2, r1, [r12]");
+  check([](encoder &e) { e.barrier(); }, "bff35b8f", "dmb ish");
+}
+
 } // namespace

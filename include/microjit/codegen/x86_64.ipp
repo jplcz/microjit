@@ -1155,6 +1155,133 @@ private:
     e_.store(w, where, reg::rdx);
   }
 
+  // --- Atomics. Every load acquires, and every store releases ---
+
+  void atomic(const ir::instruction &in) noexcept {
+    const std::uint32_t pointer_at = ir::pointer_operand(in.op);
+    const bool has_slow = in.flags.contains(ir::attribute::has_slow);
+    label back{};
+    if (has_slow) {
+      const cond fast = condition(word(in, pointer_at + 1U));
+      back = detour_unless(fast, pointer_at + 2U);
+    }
+    switch (in.op) {
+    case opcode::atomic_load:
+      atomic_load(in);
+      break;
+    case opcode::atomic_store:
+      atomic_store(in);
+      break;
+    case opcode::atomic_rmw:
+      atomic_change(in);
+      break;
+    default:
+      atomic_exchange(in);
+      break;
+    }
+    if (has_slow) {
+      e_.bind(back);
+    }
+  }
+
+  void fence(ir::memory_order order) noexcept {
+    if (order == ir::memory_order::seq_cst) {
+      e_.fence();
+    }
+  }
+
+  /** @brief Where @p in accesses the memory. May change rcx. */
+  [[nodiscard]] memory atomic_place(const ir::instruction &in) noexcept {
+    return address(word(in, ir::pointer_operand(in.op)), low32(word(in, 1)), reg::rcx, reg::rdx);
+  }
+  void atomic_load(const ir::instruction &in) noexcept {
+    const place to = result(in);
+    const reg x = to.where == place::kind::reg ? to.in : reg::rax;
+    const memory from = atomic_place(in);
+    e_.load(width_of(in.of), x, from);
+    copy(to, in_register(x));
+  }
+  void atomic_store(const ir::instruction &in) noexcept {
+    const width w = width_of(in.of);
+    const memory to = atomic_place(in);
+    if (ir::order_of(in) != ir::memory_order::seq_cst) {
+      store(w, to, operand(in, 2), false);
+      return;
+    }
+    copy(reg::rdx, operand(in, 2));
+    e_.exchange(w, to, reg::rdx);
+  }
+
+  void atomic_change(const ir::instruction &in) noexcept {
+    const width w = width_of(in.of);
+    const ir::atomic_op op = ir::atomic_op_of(in);
+    const memory at = atomic_place(in);
+    const place by = operand(in, 2);
+    if (chosen_.uses(in.first_result) == 0U && op <= ir::atomic_op::xor_) {
+      change_only(alu_of(op), w, at, by);
+      return;
+    }
+    if (op == ir::atomic_op::add || op == ir::atomic_op::xchg) {
+      copy(reg::rdx, by);
+      if (op == ir::atomic_op::add) {
+        e_.lock();
+        e_.exchange_add(w, at, reg::rdx);
+      } else {
+        e_.exchange(w, at, reg::rdx);
+      }
+      copy(result(in), in_register(reg::rdx));
+      return;
+    }
+    const label again = e_.new_label();
+    e_.load(w, reg::rax, at);
+    e_.bind(again);
+    copy(reg::rdx, by);
+    if (op <= ir::atomic_op::xor_) {
+      e_.alu(alu_of(op), wide(w), reg::rdx, reg::rax);
+    } else {
+      e_.alu(alu_op::cmp, w, reg::rdx, reg::rax);
+      e_.move_if(replaces(op), wide(w), reg::rdx, reg::rax);
+    }
+    e_.lock();
+    e_.compare_exchange(w, at, reg::rdx);
+    e_.jump_if(cond::not_equal, again);
+    copy(result(in), in_register(reg::rax));
+  }
+  /** @brief The same if nobody wants to know what was there. */
+  void change_only(alu_op op, width w, memory at, const place &by) noexcept {
+    if (by.where == place::kind::constant && (w != width::w64 || fits32(by.bits))) {
+      e_.lock();
+      e_.alu(op, w, at, low32(by.bits));
+      return;
+    }
+    const reg r = in_some_register(by, reg::rdx);
+    e_.lock();
+    e_.alu(op, w, at, r);
+  }
+  [[nodiscard]] static constexpr alu_op alu_of(ir::atomic_op op) noexcept {
+    return op == ir::atomic_op::add    ? alu_op::add
+           : op == ir::atomic_op::and_ ? alu_op::and_
+           : op == ir::atomic_op::or_  ? alu_op::or_
+                                       : alu_op::xor_;
+  }
+  /** @brief When the memory stays as it is, after a comparison of the operand with it. */
+  [[nodiscard]] static constexpr cond replaces(ir::atomic_op op) noexcept {
+    return op == ir::atomic_op::umin   ? cond::above
+           : op == ir::atomic_op::umax ? cond::below
+           : op == ir::atomic_op::smin ? cond::greater
+                                       : cond::less;
+  }
+
+  void atomic_exchange(const ir::instruction &in) noexcept {
+    const width w = width_of(in.of);
+    const memory at = atomic_place(in);
+    const reg wanted = in_some_register(operand(in, 3), reg::rdx);
+    copy(reg::rax, operand(in, 2));
+    e_.lock();
+    e_.compare_exchange(w, at, wanted);
+    with_flag(in, cond::equal);
+  }
+
   void swap_bytes(width w, reg x) noexcept {
     if (w == width::w16) {
       e_.shift(shift_op::rol, w, x, 8);
@@ -1487,6 +1614,13 @@ private:
     case opcode::ptradd:
     case opcode::ptradd_s:
       return pointer(in);
+    case opcode::atomic_load:
+    case opcode::atomic_store:
+    case opcode::atomic_rmw:
+    case opcode::atomic_cmpxchg:
+      return atomic(in);
+    case opcode::fence:
+      return fence(ir::order_of(in));
     case opcode::load:
     case opcode::store:
       return access(in);

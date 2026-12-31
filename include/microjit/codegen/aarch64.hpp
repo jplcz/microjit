@@ -47,6 +47,7 @@
 namespace microjit::codegen {
 
 struct aarch64_options {
+  bool lse = false;                     ///< The atomic accesses of Armv8.1, instead of loops.
   std::uint32_t most_frame = 1U << 15U; ///< Bytes of stack for one function, without its calls.
 };
 

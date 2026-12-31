@@ -78,7 +78,8 @@ public:
     const auto selected = chosen_.try_compute(f_, wanted);
     check(selected);
     if (!failed_) {
-      const auto computed = homes_.try_compute(f_, chosen_, Machine::homes);
+      const register_file where = self().registers();
+      const auto computed = homes_.try_compute(f_, chosen_, where);
       check(computed);
     }
     if (!failed_) {
@@ -131,6 +132,22 @@ protected:
   generator_base(const generator_base &) = delete;
   generator_base &operator=(const generator_base &) = delete;
   ~generator_base() = default;
+
+  /** @brief Where values may be. A target may have reasons to leave some out. */
+  [[nodiscard]] static constexpr register_file registers() noexcept { return Machine::homes; }
+  /** @brief All but the registers @p taken, if @p takes is true for some instruction. */
+  template <class Takes>
+  [[nodiscard]] register_file registers_without(std::uint32_t taken, Takes &&takes) const noexcept {
+    register_file left = Machine::homes;
+    for (const ir::instruction &in : f_.instructions()) {
+      if (takes(in)) {
+        left.lost &= ~taken;
+        left.kept &= ~taken;
+        break;
+      }
+    }
+    return left;
+  }
 
   // --- Errors ---
 

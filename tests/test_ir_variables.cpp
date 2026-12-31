@@ -770,4 +770,49 @@ TEST_F(IrVariables, RandomPrograms) {
   EXPECT_GT(parameters, chosen.count);
 }
 
+TEST_F(IrVariables, SlowBlockWithTwoResults) {
+  const region mem = m.try_add_region("mem").value();
+  const symbol self = add({type::ptr, type::i1, type::i32}, {type::i32});
+  builder build(m, self);
+  const variable v = build.declare(type::i32);
+  const types two{type::i32, type::i1};
+  const block slow = build.add_block(block_kind::slow, {}, two);
+  build.set(v, build.parameter(2));
+  const value seven = build.constant(type::i32, 7);
+  const value_pair got = build.atomic_cmpxchg(seven, build.parameter(2), {mem, build.parameter(0), 0, {}},
+                                              memory_order::seq_cst, build.parameter(1), slow, {});
+  const value none = build.constant(type::i32, 0);
+  const value chosen = build.select(got.second, got.first, none);
+  build.ret({chosen});
+  build.switch_to(slow);
+  const value now = build.get(v);
+  const value yes = build.constant(type::i1, 1);
+  build.resume({now, yes});
+  EXPECT_STREQ(wrong(build), "fine");
+  std::uint32_t memory = 7;
+  const std::uint64_t at = microjit_test::address(&memory);
+  EXPECT_EQ(result_of(m, {at, 0, 30}), 30U);
+  EXPECT_EQ(memory, 7U);
+  EXPECT_EQ(result_of(m, {at, 1, 30}), 7U);
+  EXPECT_EQ(memory, 30U);
+  EXPECT_EQ(result_of(m, {at, 1, 31}), 0U);
+}
+
+// An atomic access of a variable's home sees it, and what it writes is seen.
+TEST_F(IrHomes, AtomicAccesses) {
+  builder build(m, self);
+  const address home{own, build.parameter(0), 0, {}};
+  const variable a = build.declare_home(type::i32, home);
+  const value five = build.constant(type::i32, 5);
+  build.set(a, five);
+  const value old = build.atomic_rmw(atomic_op::add, build.parameter(1), home, memory_order::relaxed);
+  const value now = build.get(a);
+  const value product = build.integer(int_op::mul, old, now);
+  build.ret({product});
+  EXPECT_STREQ(wrong(build), "fine");
+  std::uint32_t memory = 0;
+  EXPECT_EQ(result_of(m, {microjit_test::address(&memory), 4}), 45U);
+  EXPECT_EQ(memory, 9U);
+}
+
 } // namespace

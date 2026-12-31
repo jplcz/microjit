@@ -87,7 +87,7 @@ template <class T> std::uintptr_t address(T *p) noexcept { return reinterpret_ca
 using numbers = reloco::array<std::uint64_t, 7>;
 struct state {
   two_words results{};
-  reloco::array<unsigned char, 352> bytes{};
+  alignas(8) reloco::array<unsigned char, 352> bytes{}; // for atomic accesses
 };
 
 class random_numbers {

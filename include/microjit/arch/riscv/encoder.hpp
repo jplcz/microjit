@@ -153,6 +153,19 @@ enum class shift_op : std::uint32_t {
   rorw = 0x6000501B,
 };
 
+/** @brief What an atomic access does with the memory and a register. */
+enum class atomic_op : std::uint32_t {
+  add = 0x0000002F,
+  swap = 0x0800002F,
+  xor_ = 0x2000002F,
+  or_ = 0x4000002F,
+  and_ = 0x6000002F,
+  min = 0x8000002F,
+  max = 0xA000002F,
+  minu = 0xC000002F,
+  maxu = 0xE000002F,
+};
+
 /** @brief With one register. All of Zbb. */
 enum class unary_op : std::uint32_t {
   clz = 0x60001013,
@@ -225,6 +238,24 @@ public:
     put(0x23U | (static_cast<std::uint32_t>(how) & 3U) << 12U | low_bits(offset, 5) << 7U |
         low_bits(offset / 32 - (offset % 32 < 0 ? 1 : 0), 7) << 25U | rs2(from) | rs1(base));
   }
+  // --- Atomics, of the extension A: `s32` or `w64`, at a multiple of the size ---
+
+  /** @brief @p old becomes what was there, with its sign. */
+  void atomic(atomic_op o, access how, bool acquires, bool releases, reg old, reg by, reg at) noexcept {
+    put(static_cast<std::uint32_t>(o) | ordered(how, acquires, releases) | rs2(by) | rs1(at) | rd(old));
+  }
+  void load_reserved(access how, bool acquires, bool releases, reg to, reg at) noexcept {
+    put(0x1000002FU | ordered(how, acquires, releases) | rs1(at) | rd(to));
+  }
+  /** @brief @p failed becomes 0 if it was stored. */
+  void store_conditional(access how, bool releases, reg failed, reg from, reg at) noexcept {
+    put(0x1800002FU | ordered(how, false, releases) | rs2(from) | rs1(at) | rd(failed));
+  }
+  /** @brief Accesses before it are done before those after it: loads and stores (2 and 1) of each. */
+  void fence(unsigned before, unsigned after) noexcept { put(0x0000000FU | before << 24U | after << 20U); }
+  /** @brief The same for all, but a load after it may be done before a store before it. */
+  void fence_tso() noexcept { put(0x8330000FU); }
+
   /** @brief The word of the size of a register at @p from. */
   void load_word(reg to, label from) noexcept {
     refer(fixup::kind::far, from);
@@ -308,6 +339,10 @@ private:
   /** @brief The lowest @p count bits in two's complement. */
   [[nodiscard]] static constexpr std::uint32_t low_bits(std::int64_t n, unsigned count) noexcept {
     return static_cast<std::uint32_t>(static_cast<std::uint64_t>(n) & reloco::low_bits<std::uint64_t>(count));
+  }
+
+  [[nodiscard]] static constexpr std::uint32_t ordered(access how, bool acquires, bool releases) noexcept {
+    return static_cast<std::uint32_t>(how) << 12U | (acquires ? 1U << 26U : 0U) | (releases ? 1U << 25U : 0U);
   }
 
   MICROJIT_API void put(std::uint32_t instruction) noexcept;

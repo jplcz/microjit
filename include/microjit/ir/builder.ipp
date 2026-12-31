@@ -22,8 +22,8 @@ MICROJIT_API block builder::add_block(block_kind kind, reloco::span<const type> 
   if (failed_) {
     return {};
   }
-  if (results.size() > (kind == block_kind::slow ? 1U : 0U)) {
-    fail(reloco::error::invalid_argument, "only a slow block has a result, and only one");
+  if (results.size() > (kind == block_kind::slow ? 2U : 0U)) {
+    fail(reloco::error::invalid_argument, "only a slow block has results, at most two");
     return {};
   }
   const reloco::result<signature> shape = m_.try_add_signature(parameters, results);
@@ -164,7 +164,8 @@ MICROJIT_API variable builder::declare_home(type t, const address &at) noexcept 
 }
 
 MICROJIT_API reloco::result<void> builder::try_note_effect(const instruction &in) noexcept {
-  const bool other = in.op == opcode::detour || in.op == opcode::store || in.flags.contains(attribute::has_slow);
+  const bool other =
+      in.op == opcode::detour || in.op == opcode::store || is_atomic(in.op) || in.flags.contains(attribute::has_slow);
   if (body().variables_.homes.empty() || !(is_call(in.op) || other)) {
     return {};
   }
@@ -387,6 +388,88 @@ MICROJIT_API void builder::store(value stored, const address &to, value conditio
   word(to.base.index);
   word(condition.index);
   target(slow, arguments);
+  end(in);
+}
+
+MICROJIT_API instruction builder::start_atomic(opcode op, type t, std::uint8_t sub, value_list values,
+                                               const address &at, attributes slow) noexcept {
+  const instruction in = start(op, t, sub, at.flags | slow);
+  word(at.where.index);
+  word(static_cast<std::uint32_t>(at.offset));
+  words(values);
+  word(at.base.index);
+  return in;
+}
+
+MICROJIT_API value builder::atomic_load(type t, const address &from, memory_order order) noexcept {
+  const instruction in = start_atomic(opcode::atomic_load, t, atomic_sub(order), {}, from, {});
+  gives(t);
+  return end(in);
+}
+
+MICROJIT_API value builder::atomic_load(type t, const address &from, memory_order order, value condition, block slow,
+                                        value_list arguments) noexcept {
+  const instruction in = start_atomic(opcode::atomic_load, t, atomic_sub(order), {}, from, attribute::has_slow);
+  word(condition.index);
+  target(slow, arguments);
+  gives(t);
+  return end(in);
+}
+
+MICROJIT_API void builder::atomic_store(value stored, const address &to, memory_order order) noexcept {
+  const instruction in = start_atomic(opcode::atomic_store, type_of(stored), atomic_sub(order), {stored}, to, {});
+  end(in);
+}
+
+MICROJIT_API void builder::atomic_store(value stored, const address &to, memory_order order, value condition,
+                                        block slow, value_list arguments) noexcept {
+  const instruction in =
+      start_atomic(opcode::atomic_store, type_of(stored), atomic_sub(order), {stored}, to, attribute::has_slow);
+  word(condition.index);
+  target(slow, arguments);
+  end(in);
+}
+
+MICROJIT_API value builder::atomic_rmw(atomic_op op, value with, const address &at, memory_order order) noexcept {
+  const instruction in = start_atomic(opcode::atomic_rmw, type_of(with), atomic_sub(order, op), {with}, at, {});
+  gives(type_of(with));
+  return end(in);
+}
+
+MICROJIT_API value builder::atomic_rmw(atomic_op op, value with, const address &at, memory_order order, value condition,
+                                       block slow, value_list arguments) noexcept {
+  const instruction in =
+      start_atomic(opcode::atomic_rmw, type_of(with), atomic_sub(order, op), {with}, at, attribute::has_slow);
+  word(condition.index);
+  target(slow, arguments);
+  gives(type_of(with));
+  return end(in);
+}
+
+MICROJIT_API value_pair builder::atomic_cmpxchg(value expected, value wanted, const address &at,
+                                                memory_order order) noexcept {
+  const instruction in =
+      start_atomic(opcode::atomic_cmpxchg, type_of(expected), atomic_sub(order), {expected, wanted}, at, {});
+  gives(type_of(expected));
+  gives(type::i1);
+  const value first = end(in);
+  return {first, result(first, 1)};
+}
+
+MICROJIT_API value_pair builder::atomic_cmpxchg(value expected, value wanted, const address &at, memory_order order,
+                                                value condition, block slow, value_list arguments) noexcept {
+  const instruction in = start_atomic(opcode::atomic_cmpxchg, type_of(expected), atomic_sub(order), {expected, wanted},
+                                      at, attribute::has_slow);
+  word(condition.index);
+  target(slow, arguments);
+  gives(type_of(expected));
+  gives(type::i1);
+  const value first = end(in);
+  return {first, result(first, 1)};
+}
+
+MICROJIT_API void builder::fence(memory_order order) noexcept {
+  const instruction in = start(opcode::fence, type::i32, atomic_sub(order));
   end(in);
 }
 

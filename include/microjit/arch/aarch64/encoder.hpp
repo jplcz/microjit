@@ -90,6 +90,9 @@ enum class select_op : std::uint8_t { select, increment, invert, negate };
 /** @brief What a load or store moves. The signed ones are only for loads, and extend to 64 bits. */
 enum class access : std::uint8_t { u8, u16, w32, w64, s8, s16, s32 };
 
+/** @brief What the atomic accesses of Armv8.1 do with the memory and a register. The values are Arm's. */
+enum class atomic_op : std::uint8_t { add, clear, eor, set, smax, smin, umax, umin, swap };
+
 /** @brief Condition codes; the values are Arm's. The lowest bit negates. */
 enum class cond : std::uint8_t {
   equal,
@@ -257,6 +260,31 @@ public:
     pair(0xA8C00000U, first, second, reg::sp, bytes);
   }
 
+  // --- Atomics. The address is a multiple of the size; the signed kinds of `access` are not for these ---
+
+  /** @brief The accesses that come after it, in this order, are done after it. */
+  void load_acquire(access how, reg to, reg base) noexcept { put(0x08DFFC00U | atomic(how, base) | number(to)); }
+  void store_release(access how, reg from, reg base) noexcept { put(0x089FFC00U | atomic(how, base) | number(from)); }
+  void load_exclusive(access how, bool acquires, reg to, reg base) noexcept {
+    put(0x085F7C00U | (acquires ? 1U << 15U : 0U) | atomic(how, base) | number(to));
+  }
+  /** @brief @p failed becomes 0 if it was stored, and else 1. It is another register than the others. */
+  void store_exclusive(access how, bool releases, reg failed, reg from, reg base) noexcept {
+    put(0x08007C00U | (releases ? 1U << 15U : 0U) | rm(failed) | atomic(how, base) | number(from));
+  }
+  /** @brief Changes the memory by @p op and @p by. @p old becomes what was there. Armv8.1. */
+  void atomic(atomic_op op, access how, bool acquires, bool releases, reg by, reg old, reg base) noexcept {
+    put(0x38200000U | (acquires ? 1U << 23U : 0U) | (releases ? 1U << 22U : 0U) |
+        static_cast<std::uint32_t>(op) << 12U | rm(by) | atomic(how, base) | number(old));
+  }
+  /** @brief Stores @p wanted if the memory is as @p old, which becomes what was there. Armv8.1. */
+  void compare_exchange(access how, bool acquires, bool releases, reg old, reg wanted, reg base) noexcept {
+    put(0x08A07C00U | (acquires ? 1U << 22U : 0U) | (releases ? 1U << 15U : 0U) | rm(old) | atomic(how, base) |
+        number(wanted));
+  }
+  /** @brief `dmb ish`, or `dmb ishld`, which is only about loads before it. */
+  void barrier(bool only_loads) noexcept { put(only_loads ? 0xD50339BFU : 0xD5033BBFU); }
+
   // --- Control ---
 
   [[nodiscard]] MICROJIT_API label new_label() noexcept;
@@ -313,6 +341,10 @@ private:
   [[nodiscard]] static constexpr std::uint32_t rn(reg r) noexcept { return number(r) << 5U; }
   [[nodiscard]] static constexpr std::uint32_t rm(reg r) noexcept { return number(r) << 16U; }
   [[nodiscard]] static constexpr std::uint32_t size(width w) noexcept { return w == width::w64 ? 1U << 31U : 0U; }
+
+  [[nodiscard]] static constexpr std::uint32_t atomic(access how, reg base) noexcept {
+    return (static_cast<std::uint32_t>(how) & 3U) << 30U | rn(base);
+  }
 
   MICROJIT_API void put(std::uint32_t instruction) noexcept;
   void three(std::uint32_t instruction, reg to, reg a, reg b, reg c) noexcept {

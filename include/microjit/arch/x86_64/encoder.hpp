@@ -113,6 +113,20 @@ public:
   void push(reg r) noexcept { short_form(0x50, width::w32, r); }
   void pop(reg r) noexcept { short_form(0x58, width::w32, r); }
 
+  // --- Atomics. `exchange` with memory is always one; the others need `lock` before them ---
+
+  void lock() noexcept { put(0xF0); }
+  void exchange(width w, memory at, reg r) noexcept { rm(w, sized(w, 0x86), r, at); }
+  /** @brief Adds @p r to the memory, and gives it what was there. */
+  void exchange_add(width w, memory at, reg r) noexcept { rm(w, sized(w, 0x0FC0), r, at); }
+  /** @brief Stores @p r if the memory is as rax, and sets the condition `equal`. If not, rax becomes what is there. */
+  void compare_exchange(width w, memory at, reg r) noexcept { rm(w, sized(w, 0x0FB0), r, at); }
+  /** @brief `mfence` */
+  void fence() noexcept {
+    opcode(0x0FAE);
+    put(0xF0);
+  }
+
   // --- Arithmetic ---
 
   void alu(alu_op op, width w, reg to, reg from) noexcept { rr(w, sized(w, group(op)), to, from); }
