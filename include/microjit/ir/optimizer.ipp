@@ -1865,7 +1865,7 @@ private:
 
 MICROJIT_API reloco::expected<void, problem> try_optimize(module &m, symbol which, reloco::allocator_ref alloc,
                                                           const optimizer_options &options) noexcept {
-  if (which.index >= m.symbols().size() || m.symbols()[which.index].kind == symbol_kind::external) {
+  if (which.index >= m.symbols().size() || !has_body(m.symbols()[which.index].kind)) {
     return reloco::unexpected(problem{reloco::error::invalid_argument, "not a function of this module"});
   }
   const auto fine = verify(m, m.functions()[m.symbols()[which.index].body], alloc);
@@ -1883,7 +1883,7 @@ MICROJIT_API reloco::expected<void, problem> try_optimize(module &m, symbol whic
 MICROJIT_API reloco::expected<void, problem> try_optimize(module &m, reloco::allocator_ref alloc,
                                                           const optimizer_options &options) noexcept {
   for (std::uint32_t s = 0; s < m.symbols().size(); ++s) {
-    if (m.symbols()[s].kind != symbol_kind::external) {
+    if (has_body(m.symbols()[s].kind)) {
       const auto done = try_optimize(m, symbol{s}, alloc, options);
       if (!done) {
         return reloco::unexpected(done.error());

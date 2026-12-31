@@ -22,17 +22,20 @@
 #endif
 
 #include <reloco/default_allocator.hpp>
+#include <reloco/scope.hpp>
 #include <reloco/span.hpp>
 #include <reloco/string_view.hpp>
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -164,6 +167,16 @@ public:
     RELOCO_UNSAFE("the tests name the right type") {
       return reinterpret_cast<F *>(placed_.at(0).address(m_.find(name).value()));
     }
+  }
+
+  /// The address of a function.
+  [[nodiscard]] std::uintptr_t at(const char *RELOCO_STATIC_STR name) const {
+    return placed_.at(0).address(m_.find(name).value());
+  }
+  /// Makes a link lead there, or to its resolver if that is 0. False if there is no such link.
+  bool link(const char *RELOCO_STATIC_STR name, std::uintptr_t to) {
+    const ir::symbol which = m_.find(name).value();
+    return (to == 0U ? placed_.at(0).try_reset_link(which) : placed_.at(0).try_set_link(which, to)).has_value();
   }
 
 private:
@@ -731,6 +744,10 @@ template <class Target> void check_indirect_calls() {
       text += "func @by_name(%to: ptr" + parameters + ") -> i64 { ^e: tail_call @like(" + passed + ") }\n";
       text +=
           "func @by_address(%to: ptr" + parameters + ") -> i64 { ^e: tail_call_indirect @like, %to(" + passed + ") }\n";
+      text += "link @to_like = @like\n";
+      text += "func @by_link(%to: ptr" + parameters + ") -> i64 { ^e: tail_call @to_like(" + passed + ") }\n";
+      text += "func host @linked(%t: ptr, %v: i64) -> i64 {\n" + start + "%r = call @to_like(" + mixed +
+              ")\n%q = call @by_link(%g" + comma + mixed + ")\n" + end;
       text += "func host @direct(%t: ptr, %v: i64) -> i64 {\n" + start + "%r = call @like(" + mixed +
               ")\n%q = call @by_name(%g" + comma + mixed + ")\n" + end;
       text += "func host @indirect(%t: ptr, %v: i64) -> i64 {\n" + start + "%r = call_indirect @like, %g(" + mixed +
@@ -743,6 +760,9 @@ template <class Target> void check_indirect_calls() {
         ASSERT_EQ(c.template function<type>("indirect")(table.data(), v),
                   c.template function<type>("direct")(table.data(), v))
             << count << " arguments, " << kept << " kept";
+        ASSERT_EQ(c.template function<type>("linked")(table.data(), v),
+                  c.template function<type>("direct")(table.data(), v))
+            << count << " arguments, " << kept << " kept, by a link";
       }
     }
   }
@@ -887,6 +907,90 @@ func host @from_half(%n: i32) -> ptr { ^e: %y = add.i32 %n, 1 %x = inttoptr %y r
   EXPECT_EQ(c.template function<std::uint32_t(std::uintptr_t)>("half")(p), 0xFEDCBA99U);
   EXPECT_EQ(c.template function<std::uintptr_t(std::uint8_t)>("from_byte")(0xF1), 0xF1U);
   EXPECT_EQ(c.template function<std::uintptr_t(std::uint32_t)>("from_half")(0xFFFFFFF0U), 0xFFFFFFF1U);
+}
+
+/// Two pieces of code that are placed one after the other, and then lead to each other, as a recompiler has them.
+template <class Target> void check_links() {
+  const std::string text = R"(profile kernel.1
+link @next = @not_yet
+link @other = @not_yet
+func @block(%n: i32, %sum: i64) -> i64 {
+^e:
+  %more = icmp.ne.i32 %n, 0
+  br_if %more, ^on, ^done
+^on:
+  %wide = zext.i64 %n
+  %sum2 = add.i64 %sum, %wide
+  %n2 = sub.i32 %n, 1
+  tail_call @next(%n2, %sum2)
+^done:
+  ret %sum
+}
+func @not_yet(%n: i32, %sum: i64) -> i64 {
+^e:
+  %r = or.i64 %sum, 0x8000000000000000
+  ret %r
+}
+func host @run(%n: i32) -> i64 { ^e: %r = call @block(%n, 0) ret %r }
+link @three = @split
+func @split(%n: i32) -> (i32, i32, i32) { ^e: %a = mul.i32 %n, 3 %b = mul.i32 %n, 5 ret %a, %b, %n }
+func host @sum(%n: i32) -> i32 {
+^e:
+  %a, %b, %c = call @three(%n)
+  %d = sub.i32 %b, %a
+  %s = mul.i32 %d, %c
+  ret %s
+}
+func host @run_other(%n: i32) -> i64 { ^e: %r = call @other(%n, 5) ret %r })";
+  compiled<Target> a(text);
+  compiled<Target> b(text);
+  const auto run = [](const compiled<Target> &c, const char *RELOCO_STATIC_STR name, std::uint32_t n) {
+    return c.template function<std::uint64_t(std::uint32_t)>(name)(n);
+  };
+  constexpr std::uint64_t mark = std::uint64_t{1} << 63U;
+  constexpr std::uint32_t rounds = 1000000;
+  constexpr std::uint64_t all = std::uint64_t{rounds} * (rounds + 1U) / 2U;
+  EXPECT_EQ(run(a, "run", 0), 0U);
+  EXPECT_EQ(run(a, "run", rounds), mark | rounds);
+  EXPECT_EQ(a.template function<std::uint32_t(std::uint32_t)>("sum")(7), 98U); // more results than C++ has
+  EXPECT_TRUE(a.link("next", b.at("block")));
+  EXPECT_EQ(run(a, "run", rounds), mark | (std::uint64_t{rounds} * 2U - 1U));
+  EXPECT_TRUE(b.link("next", a.at("block")));
+  EXPECT_EQ(run(a, "run", rounds), all); // and the stack does not grow
+  EXPECT_EQ(run(b, "run", rounds), all);
+  EXPECT_EQ(run(a, "run_other", 9), mark | 5U); // each link is another one
+  EXPECT_TRUE(b.link("next", 0));               // back to the resolver
+  EXPECT_EQ(run(a, "run", rounds), mark | (std::uint64_t{rounds} * 2U - 1U));
+  EXPECT_FALSE(a.link("block", b.at("block")));
+  EXPECT_FALSE(a.link("block", 0));
+}
+
+/// Code that runs until another thread makes its link lead elsewhere.
+template <class Target> void check_link_while_running() {
+  compiled<Target> c(R"(profile kernel.1
+region @m
+link @next = @again
+func @again(%started: ptr, %n: i32) -> i32 {
+^e:
+  store.i32 @m, 1, %started, volatile
+  %m = add.i32 %n, 1
+  tail_call @next(%started, %m)
+}
+func @stop(%started: ptr, %n: i32) -> i32 { ^e: %r = or.i32 %n, 1 ret %r }
+func host @run(%started: ptr) -> i32 { ^e: %r = call @again(%started, 0) ret %r })");
+  std::atomic<std::uint32_t> started{0};
+  std::uint32_t result = 0;
+  const auto run = c.template function<std::uint32_t(void *)>("run");
+  const auto done = reloco::scope([&](reloco::thread_scope &threads) {
+    const auto other = threads.spawn([&] { result = run(&started); });
+    EXPECT_TRUE(other.has_value());
+    while (other && started.load() == 0U) {
+      std::this_thread::yield();
+    }
+    EXPECT_TRUE(c.link("next", c.at("stop"))); // or this does not end
+  });
+  EXPECT_TRUE(done.has_value());
+  EXPECT_NE(result, 0U);
 }
 
 /// An interpreter without a loop: each operation goes to the next by its address, and the stack does not grow.

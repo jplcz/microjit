@@ -185,7 +185,7 @@ inline void check_call(operand_checker &check, const module &m, const function &
     return;
   }
   const symbol_info &self = m.symbols()[f.self().index];
-  check.require(callee.kind == symbol_kind::internal && self.kind == symbol_kind::internal,
+  check.require(is_called_internally(callee.kind) && self.kind == symbol_kind::internal,
                 "a tail call is between internal functions");
   check.require(same_types(m.results(callee.shape), m.results(self.shape)),
                 "a tail call needs a function with the same results");

@@ -124,7 +124,7 @@ private:
   // --- Calling conventions ---
 
   [[nodiscard]] bool is_internal(ir::symbol s) const noexcept {
-    return m_.symbols()[s.index].kind == ir::symbol_kind::internal;
+    return ir::is_called_internally(m_.symbols()[s.index].kind);
   }
   /** @brief The results are in a struct, whose address is the first argument. */
   [[nodiscard]] bool returns_struct(ir::symbol s) const noexcept {
@@ -1091,6 +1091,20 @@ private:
     return work;
   }
 
+  /** @brief The address of @p callee, an external or a link, to `work`. */
+  void load_target(ir::symbol callee) noexcept {
+    const literal l{e_.new_label(), callee};
+    const auto added = literals_.try_push_back(l);
+    check(added);
+    if (literals_.size() == 1U) {
+      first_literal_ = e_.size();
+    }
+    e_.load_word(work, l.at);
+    if (m_.symbols()[callee.index].kind == ir::symbol_kind::link) {
+      e_.load(access::w32, work, work, 0);
+    }
+  }
+
   /** @brief The results are in r0 to r3 after it, or else in memory from the returned word of the frame on. */
   [[nodiscard]] std::uint32_t call_with(const ir::instruction &in, ir::symbol callee) noexcept {
     const std::uint32_t words = place_arguments(callee);
@@ -1101,14 +1115,8 @@ private:
     }
     if (ir::is_indirect(in.op)) {
       e_.call(address);
-    } else if (m_.symbols()[callee.index].kind == ir::symbol_kind::external) {
-      const literal l{e_.new_label(), callee};
-      const auto added = literals_.try_push_back(l);
-      check(added);
-      if (literals_.size() == 1U) {
-        first_literal_ = e_.size();
-      }
-      e_.load_word(work, l.at);
+    } else if (!ir::has_body(m_.symbols()[callee.index].kind)) {
+      load_target(callee);
       e_.call(work);
     } else {
       e_.call(functions_[callee.index]);
@@ -1149,6 +1157,9 @@ private:
     epilogue(reg::lr);
     if (ir::is_indirect(in.op)) {
       e_.jump(address);
+    } else if (m_.symbols()[callee.index].kind == ir::symbol_kind::link) {
+      load_target(callee);
+      e_.jump(work);
     } else {
       e_.jump(functions_[callee.index]);
     }

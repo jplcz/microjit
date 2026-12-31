@@ -10,7 +10,7 @@ SPDX-License-Identifier: BSD-2-Clause
 (`eval.hpp`), the module with its builder and verifier (`module.hpp`, `builder.hpp`, `verifier.hpp`), the text format
 (`text.hpp`), the reference interpreter (`interpreter.hpp`) and an optimizer (`optimizer.hpp`). `microjit/codegen/` has
 the code generators for x86-64, AArch64, RISC-V (64 and 32 bits) and Cortex-M. Still missing in these are floating
-point, atomics, link slots and builder variables.
+point, atomics and builder variables.
 The rest is a proposal.
 [Section 14](#14-decisions) lists what is decided and what is still open.
 
@@ -39,7 +39,7 @@ A recompiler that turns basic blocks of RV32 code into x86-64 code sets the mini
 | Have the engine do a load or store that is not plain memory (`region_access`), then go on, or stop | slow blocks (section 6) |
 | Detect stores into code that was translated | a load from the code map and a `guard` |
 | Return the next pc and a reason | functions with several results |
-| Not yet: guest registers kept in host registers, blocks linked to each other | SSA values, `tail_call` through link slots |
+| Not yet: guest registers kept in host registers, blocks linked to each other | SSA values, `tail_call` through links |
 
 The constraints come from where microjit runs. It must work inside a kernel or firmware: memory only from the caller's
 allocator, no exceptions, no floating-point registers used by the compiler itself, bounded stack, every failure
@@ -240,8 +240,7 @@ shows that the case cannot occur.
 | `br_if %c, ^a(args), ^b(args)` | Two ways |
 | `switch.T %v, [0: ^a, 1: ^b(...)], ^default` | Many ways; compiled as a jump table or as comparisons |
 | `ret values` | Return the function's results |
-| `tail_call @f(args)` | Leave this frame and continue in `@f`, which has the same results and convention |
-| `tail_call_link #n(args)` | The same, to wherever link slot `n` points now |
+| `tail_call @f(args)` | Leave this frame and continue in `@f`, which has the same results and convention. `@f` may be a [link](#links) |
 | `tail_call_indirect @f, %p(args)` | The same, to the address `%p`, where there is a function like `@f` |
 | `resume values` | Only in a slow block: go back to where it was entered, with these results |
 | `trap` | Control must not get here; stops the way the target's trap instruction does |
@@ -329,15 +328,31 @@ memory, so the engine sees the exact state at that instruction. The engine then 
 An event from *another* thread, such as a timer interrupt, does not call the engine. It sets a flag or clears the
 instruction counter, which the fragment looks at with a `volatile` load at its backward branches.
 
-### Link slots
+### Links
 
-A function may have numbered **link slots**, each the address of another fragment. `tail_call_link #n` jumps there. A
-slot starts out at a resolver the frontend supplies; once the target has been translated, the frontend sets the slot,
-and from then on fragments run into each other without a lookup. When the target is dropped, its slots go back to the
-resolver.
+```
+link @next = @not_yet
 
-The IR does not say how a slot is implemented. Where the OS backend can change running code, it can be a patched direct
-jump; everywhere else it is a word of data and an indirect jump.
+func @block(%ctx: ptr) -> i32 {
+...
+  tail_call @next(%ctx)
+}
+func @not_yet(%ctx: ptr) -> i32 { ^entry: ret 0x10000040 }
+```
+
+A **link** is a place that has the address of another fragment. `tail_call @next(...)` goes wherever it leads now, and
+`call` can use it, too. It starts out at its *resolver*, an internal function of the same module, which also says what
+arguments and results it has, so a link always leads somewhere. The resolver of a recompiler may return the guest
+address that is wanted, or call the engine. Once the target has been translated, the frontend calls
+`placed_code::try_set_link`, and from then on fragments run into each other without a lookup. Before the target is
+dropped, `try_reset_link` brings back the resolver.
+
+Links may be set while the code runs, on this CPU or another. The code reads the link just before it goes there, so it
+arrives at the function before or the new one. The one before must stay in place until nothing can be on the way to it.
+As with calls by address, whoever sets a link promises that the function there is like the resolver.
+
+A link is a word of data and an indirect jump, which works everywhere. Where the OS backend can change running code, it
+could be a patched direct jump instead. That would be faster, and nothing in the IR would change.
 
 ### Loops that do not end
 
@@ -676,9 +691,10 @@ printer writes. Each file starts with its profile, which also fixes the meaning 
 versions of microjit keep reading it.
 
 ```
-module    = "profile" name "." integer { "+" name } { region | external | function }
+module    = "profile" name "." integer { "+" name } { region | external | link | function }
 region    = "region" "@" name [ "readonly" | "private" ]
 external  = "external" "@" name "(" [ types ] ")" [ "->" results ] { effect }
+link      = "link" "@" name "=" "@" name
 effect    = "pure" | ( "reads" | "writes" ) "(" "@" name { "," "@" name } ")"
 function  = "func" [ "host" ] "@" name "(" [ params ] ")" [ "->" results ] "{" { block } "}"
 results   = type | "(" types ")"
@@ -693,7 +709,7 @@ case      = integer ":" target
 target    = "^" name [ "(" operands ")" ]
 operands  = operand { "," operand }
 operand   = "%" name [ "+" integer ] | [ type ] integer | "sym" "@" name | "@" name [ "(" operands ")" ] | target
-          | "#" integer [ "(" operands ")" ] | attribute
+          | attribute
           | "when" operand | "else" operand | "on_fault" operand
 comment   = ";" to the end of the line
 ```

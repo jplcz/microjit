@@ -76,6 +76,7 @@ region @own private
 external @helper(i32, ptr) -> (i32, i1) reads(@mem, @rom) writes(@mem)
 external @sqrt(i64) -> i64 pure
 external @unknown()
+link @next = @work
 
 func host @enter(%p: ptr) -> i32 {
 ^entry:
@@ -119,7 +120,8 @@ func @work(%p: ptr, %n: i32) -> i32 {
   %more = icmp.ne.i32 %m2, 0
   br_if %more, ^loop(%m2), ^last
 ^last:
-  tail_call @work(%p, %m2)
+  %first = call @next(%p, 1)
+  tail_call @next(%p, %m2)
 ^dead_end:
   switch.i32 %n, [0: ^only, 7: ^loop(%h), 0x100000: ^only, -1: ^loop(5)], ^only
 ^only:
@@ -248,6 +250,11 @@ TEST_F(IrText, RefusesBadModules) {
   EXPECT_EQ(says("profile kernel.1 func @f() { }"), "1:30: expected a block");
   EXPECT_EQ(says("profile kernel.1 external @f() external @f()"), "1:41: the name is taken");
   EXPECT_EQ(says("profile kernel.1 region @"), "1:25: expected the name of a region");
+  EXPECT_EQ(says("profile kernel.1 link @a = @b"), "1:28: a link needs an internal function");
+  EXPECT_EQ(says("profile kernel.1 external @b() link @a = @b"), "1:42: a link needs an internal function");
+  EXPECT_EQ(says("profile kernel.1 link @a = @a"), "1:28: a link needs an internal function");
+  EXPECT_EQ(says("profile kernel.1 link @a @b"), "1:26: expected '='");
+  EXPECT_EQ(says("profile kernel.1 func @b() { ^e: ret } link @b = @b"), "1:45: the name is taken");
   EXPECT_EQ(says("profile kernel.1"), "accepted");
 }
 

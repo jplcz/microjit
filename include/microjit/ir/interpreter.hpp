@@ -62,7 +62,8 @@ public:
       : m_(m), externals_(externals), frames_(alloc), values_(alloc), moved_(alloc), given_(alloc) {}
 
   /**
-   * @brief Says where the functions are, by symbol, for indirect calls. The numbers only have to differ; 0 is none.
+   * @brief Says where the functions are, by symbol, for indirect calls, and for links which
+   * function they lead to. The numbers only have to differ; 0 is none, and leaves a link with its resolver.
    *
    * @p addresses must stay until the last run.
    */

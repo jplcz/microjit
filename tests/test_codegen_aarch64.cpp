@@ -88,6 +88,8 @@ TEST_F(CodegenAarch64, Dispatch) { microjit_test::check_dispatch<aarch64>(); }
 TEST_F(CodegenAarch64, IndirectCalls) { microjit_test::check_indirect_calls<aarch64>(); }
 TEST_F(CodegenAarch64, IndirectExternals) { microjit_test::check_indirect_externals<aarch64>(); }
 TEST_F(CodegenAarch64, ThreadedCode) { microjit_test::check_threaded_code<aarch64>(); }
+TEST_F(CodegenAarch64, Links) { microjit_test::check_links<aarch64>(); }
+TEST_F(CodegenAarch64, LinkWhileRunning) { microjit_test::check_link_while_running<aarch64>(); }
 TEST_F(CodegenAarch64, ResultsInMemory) { microjit_test::check_results_in_memory<aarch64>(); }
 TEST_F(CodegenAarch64, StackSlots) {
   aarch64::options options;

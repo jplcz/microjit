@@ -293,6 +293,30 @@ TEST_F(IrBuilder, StackSlots) {
   });
 }
 
+TEST_F(IrBuilder, Links) {
+  const types word{type::i32};
+  const symbol resolver = add("resolver", word, word);
+  const symbol outside = add("outside", word, word, symbol_kind::host);
+  const symbol link = m.try_add_link("link", resolver).value();
+  EXPECT_EQ(m.symbols()[link.index].shape.parameter_count, 1U);
+  EXPECT_FALSE(m.try_add_link("link", resolver).has_value()); // the name is taken
+  EXPECT_FALSE(m.try_add_link("second", link).has_value());
+  EXPECT_FALSE(m.try_add_link("second", outside).has_value());
+  EXPECT_FALSE(m.try_add_link("second", symbol{99}).has_value());
+  EXPECT_FALSE(m.try_add_function("third", word, word, symbol_kind::link).has_value());
+
+  const symbol self = add("caller", word, word);
+  builder build(m, self);
+  const value got = build.call(link, {build.parameter(0)});
+  build.tail_call(link, {got});
+  EXPECT_STREQ(wrong(build), "");
+  builder none(m, link);
+  EXPECT_STREQ(wrong(none), "a builder needs a function of the module");
+  builder from_outside(m, outside);
+  from_outside.tail_call(link, {from_outside.parameter(0)});
+  EXPECT_STREQ(wrong(from_outside), "a tail call is between internal functions");
+}
+
 TEST_F(IrBuilder, RefusesMistakes) {
   const symbol host = add("host", {}, {}, symbol_kind::host);
   const types word{type::i32};

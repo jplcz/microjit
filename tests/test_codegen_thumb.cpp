@@ -367,6 +367,8 @@ TEST_F(CodegenThumb, Dispatch) { microjit_test::check_dispatch<thumb>(); }
 TEST_F(CodegenThumb, IndirectCalls) { microjit_test::check_indirect_calls<thumb>(); }
 TEST_F(CodegenThumb, IndirectExternals) { microjit_test::check_indirect_externals<thumb>(); }
 TEST_F(CodegenThumb, ThreadedCode) { microjit_test::check_threaded_code<thumb>(); }
+TEST_F(CodegenThumb, Links) { microjit_test::check_links<thumb>(); }
+TEST_F(CodegenThumb, LinkWhileRunning) { microjit_test::check_link_while_running<thumb>(); }
 TEST_F(CodegenThumb, ResultsInMemory) { microjit_test::check_results_in_memory<thumb>(); }
 TEST_F(CodegenThumb, StackSlots) {
   thumb::options options;

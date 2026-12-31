@@ -177,7 +177,17 @@ enum class symbol_kind : std::uint8_t {
   external,
   internal, ///< A function that generated code calls.
   host,     ///< A function that C++ calls.
+  link,     ///< A place that has the address of a function like an internal one, and gets another while code runs.
 };
+
+/** @brief There is a function in the module: `symbol_info::body`. */
+[[nodiscard]] constexpr bool has_body(symbol_kind kind) noexcept {
+  return kind == symbol_kind::internal || kind == symbol_kind::host;
+}
+/** @brief Is called in the way of generated code, not in that of the platform's C++. */
+[[nodiscard]] constexpr bool is_called_internally(symbol_kind kind) noexcept {
+  return kind == symbol_kind::internal || kind == symbol_kind::link;
+}
 
 /** @brief What a call may touch: one bit per region. The default is everything. */
 struct effects {
@@ -194,7 +204,7 @@ struct symbol_info {
   symbol_kind kind = symbol_kind::external;
   signature shape{};
   effects touches{};
-  std::uint32_t body = 0; ///< The function, unless it is an external.
+  std::uint32_t body = 0; ///< The function; for a link, the symbol of its resolver; nothing for an external.
 };
 
 enum class region_kind : std::uint8_t {
@@ -286,6 +296,12 @@ public:
                                                                      reloco::span<const type> parameters,
                                                                      reloco::span<const type> results,
                                                                      symbol_kind kind = symbol_kind::internal) noexcept;
+  /**
+   * @brief Adds a link, which is called like @p resolver, an internal function, and leads there at first.
+   *
+   * Once the code is placed, `placed_code::set_link` makes it lead elsewhere.
+   */
+  [[nodiscard]] MICROJIT_API reloco::result<symbol> try_add_link(reloco::string_view name, symbol resolver) noexcept;
 
   [[nodiscard]] const profile &written_for() const noexcept RELOCO_LIFETIMEBOUND { return profile_; }
   [[nodiscard]] reloco::allocator_ref allocator() const noexcept { return alloc_; }

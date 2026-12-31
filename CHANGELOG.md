@@ -31,4 +31,6 @@
   numbers are close together, and otherwise compares by halves.
 - `call_indirect` and `tail_call_indirect`: calls of an address, in the way that a function of the module is called.
 - `stack_slot`, for memory in the frame of a function, and `ptrtoint` and `inttoptr`.
+- `link @next = @resolver`: calls and tail calls whose target can be changed while the code runs, with
+  `placed_code::try_set_link` and `try_reset_link`.
 - `codegen/placement.hpp`: puts generated code into executable memory, through an OS backend.

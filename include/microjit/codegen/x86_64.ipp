@@ -1369,6 +1369,16 @@ private:
 
   // --- Calls ---
 
+  /** @brief The address of @p callee, an external or a link, to rax. */
+  void load_target(ir::symbol callee) noexcept {
+    e_.move_address(reg::rax, 0);
+    const auto added = out_.addresses.try_push_back(address_slot{static_cast<std::uint32_t>(e_.size() - 8U), callee});
+    check(added);
+    if (m_.symbols()[callee.index].kind == ir::symbol_kind::link) {
+      e_.load(width::w64, reg::rax, memory{reg::rax, 0});
+    }
+  }
+
   void call(const ir::instruction &in) noexcept {
     const ir::symbol callee{word(in, 0)};
     const ir::symbol_info &info = m_.symbols()[callee.index];
@@ -1389,10 +1399,8 @@ private:
     do_moves();
     if (indirect) {
       e_.call(call_register);
-    } else if (external) {
-      e_.move_address(reg::rax, 0);
-      const auto added = out_.addresses.try_push_back(address_slot{static_cast<std::uint32_t>(e_.size() - 8U), callee});
-      check(added);
+    } else if (external || info.kind == ir::symbol_kind::link) {
+      load_target(callee);
       e_.call(reg::rax);
     } else {
       e_.call(functions_[callee.index]);
@@ -1428,6 +1436,9 @@ private:
     epilogue();
     if (indirect) {
       e_.jump(call_register);
+    } else if (m_.symbols()[word(in, 0)].kind == ir::symbol_kind::link) {
+      load_target(ir::symbol{word(in, 0)});
+      e_.jump(reg::rax);
     } else {
       e_.jump(functions_[word(in, 0)]);
     }
@@ -1595,7 +1606,7 @@ public:
       }
     }
     for (std::uint32_t i = 0; i < m_.symbols().size(); ++i) {
-      if (m_.symbols()[i].kind == ir::symbol_kind::external) {
+      if (!ir::has_body(m_.symbols()[i].kind)) {
         continue;
       }
       const ir::function &f = m_.functions()[m_.symbols()[i].body];
@@ -1613,10 +1624,13 @@ public:
       return no_memory();
     }
     for (std::size_t i = 0; i < functions_.size(); ++i) {
-      const bool external = m_.symbols()[i].kind == ir::symbol_kind::external;
-      if (!out.entries.try_push_back(external ? machine_code::nowhere : e_.position(functions_[i]))) {
+      const bool there = ir::has_body(m_.symbols()[i].kind);
+      if (!out.entries.try_push_back(there ? e_.position(functions_[i]) : machine_code::nowhere)) {
         return no_memory();
       }
+    }
+    if (!try_list_links(m_, out)) {
+      return no_memory();
     }
     out.bytes = e_.take();
     return out;

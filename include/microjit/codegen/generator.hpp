@@ -557,7 +557,7 @@ try_generate_module(const ir::module &m, reloco::allocator_ref alloc RELOCO_LIFE
     }
   }
   for (std::uint32_t i = 0; i < m.symbols().size(); ++i) {
-    if (m.symbols()[i].kind == ir::symbol_kind::external) {
+    if (!ir::has_body(m.symbols()[i].kind)) {
       continue;
     }
     e.align(alignment);
@@ -573,10 +573,13 @@ try_generate_module(const ir::module &m, reloco::allocator_ref alloc RELOCO_LIFE
     return reloco::unexpected(ir::problem{reloco::error::out_of_range, "a function is too long for its jumps"});
   }
   for (std::size_t i = 0; i < functions.size(); ++i) {
-    const bool external = m.symbols()[i].kind == ir::symbol_kind::external;
-    if (!out.entries.try_push_back(external ? machine_code::nowhere : e.position(functions[i]))) {
+    const bool there = ir::has_body(m.symbols()[i].kind);
+    if (!out.entries.try_push_back(there ? e.position(functions[i]) : machine_code::nowhere)) {
       return reloco::unexpected(no_memory);
     }
+  }
+  if (!try_list_links(m, out)) {
+    return reloco::unexpected(no_memory);
   }
   out.bytes = e.take();
   return out;

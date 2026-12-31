@@ -727,8 +727,47 @@ inline void declare_symbol(text_reader &in, module &m, name_table &symbols, bool
   }
 }
 
+struct link_text {
+  text_site at{};
+  reloco::string_view name;
+  text_site resolver_at{};
+  reloco::string_view resolver;
+};
+
+[[nodiscard]] inline link_text read_link(text_reader &in) noexcept {
+  link_text l;
+  l.at = in.here();
+  l.name = in.name('@', "expected the name of a link");
+  if (!in.skip_operator("=")) {
+    in.fail_here("expected '='");
+  }
+  l.resolver_at = in.here();
+  l.resolver = in.name('@', "expected the name of a function");
+  return l;
+}
+
+/** @brief After all functions, since a resolver may come later in the text. */
+inline void declare_link(text_reader &in, module &m, name_table &symbols, const link_text &l) noexcept {
+  const reloco::optional<symbol> resolver = m.find(l.resolver);
+  if (!resolver || m.symbols()[resolver.value().index].kind != symbol_kind::internal) {
+    in.fail(l.resolver_at, "a link needs an internal function");
+    return;
+  }
+  const reloco::result<symbol> added = m.try_add_link(l.name, resolver.value());
+  if (!added) {
+    in.fail(l.at, added.error(), describe(added.error()));
+    return;
+  }
+  const auto listed = symbols.try_insert(l.name, added.value().index);
+  if (!listed) {
+    in.fail(l.at, listed.error(), describe(listed.error()));
+  }
+}
+
 /** @brief First pass: everything but the bodies, so that these can refer to what comes later. */
-inline void read_declarations(text_reader &in, module &m, name_table &symbols) noexcept {
+inline void read_declarations(text_reader &in, module &m, name_table &symbols,
+                              reloco::allocator_ref alloc RELOCO_LIFETIME_CAPTURE_BY(symbols)) noexcept {
+  reloco::vector<link_text> links(alloc);
   while (in.ok() && !in.at_end()) {
     if (in.skip_word("region")) {
       declare_region(in, m);
@@ -743,9 +782,15 @@ inline void read_declarations(text_reader &in, module &m, name_table &symbols) n
         }
         in.next();
       }
+    } else if (in.skip_word("link")) {
+      const link_text l = read_link(in);
+      in.check(links.try_push_back(l));
     } else {
-      in.fail_here("expected region, external or func");
+      in.fail_here("expected region, external, link or func");
     }
+  }
+  for (std::size_t i = 0; i < links.size() && in.ok(); ++i) {
+    declare_link(in, m, symbols, links[i]);
   }
 }
 
@@ -1421,7 +1466,7 @@ inline void read_bodies(text_reader &in, module &m, const name_table &symbols, r
                                                                     reloco::allocator_ref alloc) noexcept {
   const microfmt::token_stream start = in.place();
   name_table symbols(alloc);
-  read_declarations(in, m, symbols);
+  read_declarations(in, m, symbols, alloc);
   if (in.ok()) {
     in.go_to(start);
     read_bodies(in, m, symbols, alloc);
@@ -1455,6 +1500,9 @@ MICROJIT_API reloco::result<void> try_print(const microfmt::sink &out, const mod
       detail::print_external(out, m, s);
       continue;
     }
+    if (s.kind == symbol_kind::link) {
+      continue;
+    }
     const function &f = m.functions()[s.body];
     const auto fine = verify(m, f, alloc);
     if (!fine) {
@@ -1462,6 +1510,11 @@ MICROJIT_API reloco::result<void> try_print(const microfmt::sink &out, const mod
     }
     detail::function_printer printer(out, m, f, alloc);
     RELOCO_RETURN_IF_ERROR(printer.try_print(alloc));
+  }
+  for (const symbol_info &s : m.symbols()) {
+    if (s.kind == symbol_kind::link) {
+      microfmt::format_to(out, "\nlink @{} = @{}\n", m.name(s), m.name(m.symbols()[s.body]));
+    }
   }
   return {};
 }

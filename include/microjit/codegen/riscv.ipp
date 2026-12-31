@@ -152,7 +152,7 @@ private:
   // --- Calling conventions ---
 
   [[nodiscard]] bool is_internal(ir::symbol s) const noexcept {
-    return m_.symbols()[s.index].kind == ir::symbol_kind::internal;
+    return ir::is_called_internally(m_.symbols()[s.index].kind);
   }
   [[nodiscard]] bool is_pair(type t) const noexcept { return size_ == 32U && t == type::i64; }
   /** @brief The results are in a struct in memory, whose address is the first argument. */
@@ -1249,6 +1249,17 @@ private:
     do_moves();
   }
 
+  /** @brief The address of @p callee, an external or a link, to `work`. */
+  void load_target(ir::symbol callee) noexcept {
+    const literal l{e_.new_label(), callee};
+    const auto added = literals_.try_push_back(l);
+    check(added);
+    e_.load_word(work, l.at);
+    if (m_.symbols()[callee.index].kind == ir::symbol_kind::link) {
+      e_.load(whole(), work, work, 0);
+    }
+  }
+
   void call(const ir::instruction &in) noexcept {
     const ir::symbol callee{word(in, 0)};
     const bool in_memory = returns_struct(callee);
@@ -1266,11 +1277,8 @@ private:
     }
     if (ir::is_indirect(in.op)) {
       e_.call(work_3);
-    } else if (m_.symbols()[callee.index].kind == ir::symbol_kind::external) {
-      const literal l{e_.new_label(), callee};
-      const auto added = literals_.try_push_back(l);
-      check(added);
-      e_.load_word(work, l.at);
+    } else if (!ir::has_body(m_.symbols()[callee.index].kind)) {
+      load_target(callee);
       e_.call(work);
     } else {
       e_.call(functions_[callee.index]);
@@ -1300,6 +1308,9 @@ private:
     epilogue();
     if (ir::is_indirect(in.op)) {
       e_.jump(work_3);
+    } else if (m_.symbols()[callee.index].kind == ir::symbol_kind::link) {
+      load_target(callee);
+      e_.jump(work);
     } else {
       e_.jump_to_function(functions_[callee.index], work);
     }

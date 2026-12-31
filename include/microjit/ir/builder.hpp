@@ -71,7 +71,7 @@ struct value_pair {
 class RELOCO_POINTER builder {
 public:
   builder(module &m RELOCO_LIFETIMEBOUND RELOCO_LIFETIME_CAPTURE_BY_THIS, symbol of) noexcept : m_(m) {
-    if (of.index >= m.symbols_.size() || m.symbols_[of.index].kind == symbol_kind::external) {
+    if (of.index >= m.symbols_.size() || !has_body(m.symbols_[of.index].kind)) {
       fail(reloco::error::invalid_argument, "a builder needs a function of the module");
       return;
     }

@@ -89,11 +89,22 @@ MICROJIT_API reloco::result<symbol> module::try_add_external(reloco::string_view
   return try_add_symbol(name, info);
 }
 
+MICROJIT_API reloco::result<symbol> module::try_add_link(reloco::string_view name, symbol resolver) noexcept {
+  if (resolver.index >= symbols_.size() || symbols_[resolver.index].kind != symbol_kind::internal) {
+    return reloco::unexpected(reloco::error::invalid_argument);
+  }
+  symbol_info info;
+  info.kind = symbol_kind::link;
+  info.shape = symbols_[resolver.index].shape;
+  info.body = resolver.index;
+  return try_add_symbol(name, info);
+}
+
 MICROJIT_API reloco::result<symbol> module::try_add_function(reloco::string_view name,
                                                              reloco::span<const type> parameters,
                                                              reloco::span<const type> results,
                                                              symbol_kind kind) noexcept {
-  if (kind == symbol_kind::external) {
+  if (!has_body(kind)) {
     return reloco::unexpected(reloco::error::invalid_argument);
   }
   symbol_info info;

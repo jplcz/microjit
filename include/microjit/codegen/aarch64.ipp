@@ -1003,12 +1003,23 @@ private:
 
   /** @brief The results of functions that C++ knows are in fewer registers. */
   [[nodiscard]] std::uint32_t most_results(ir::symbol s) const noexcept {
-    return m_.symbols()[s.index].kind == ir::symbol_kind::internal ? passed_in_registers : 2U;
+    return ir::is_called_internally(m_.symbols()[s.index].kind) ? passed_in_registers : 2U;
   }
 
   /** @brief Where the address of an indirect call is. */
   [[nodiscard]] place target_address(const ir::instruction &in) const noexcept {
     return operand(in, in.operand_count - std::size_t{1});
+  }
+
+  /** @brief The address of @p callee, an external or a link, to `work`. */
+  void load_target(ir::symbol callee) noexcept {
+    const literal l{e_.new_label(), callee};
+    const auto added = literals_.try_push_back(l);
+    check(added);
+    e_.load_word(work, l.at);
+    if (m_.symbols()[callee.index].kind == ir::symbol_kind::link) {
+      e_.load(access::w64, work, work, 0);
+    }
   }
 
   void call(const ir::instruction &in) noexcept {
@@ -1030,11 +1041,8 @@ private:
     const bool external = m_.symbols()[callee.index].kind == ir::symbol_kind::external;
     if (indirect) {
       e_.call(work_3);
-    } else if (external) {
-      const literal l{e_.new_label(), callee};
-      const auto added = literals_.try_push_back(l);
-      check(added);
-      e_.load_word(work, l.at);
+    } else if (external || m_.symbols()[callee.index].kind == ir::symbol_kind::link) {
+      load_target(callee);
       e_.call(work);
     } else {
       e_.call(functions_[callee.index]);
@@ -1067,6 +1075,9 @@ private:
     epilogue();
     if (indirect) {
       e_.jump(work_3);
+    } else if (m_.symbols()[callee.index].kind == ir::symbol_kind::link) {
+      load_target(callee);
+      e_.jump(work);
     } else {
       e_.jump(functions_[callee.index]);
     }

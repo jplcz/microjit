@@ -46,6 +46,9 @@ public:
                     : "func @g" + std::to_string(n) + "(%p: ptr" + rest + ") -> (i64, i64) {\n";
       function(n);
     }
+    for (unsigned n = 1; n < functions_; ++n) {
+      text_ += "link @l" + std::to_string(n) + " = @g" + std::to_string(n) + "\n";
+    }
     return text_;
   }
 
@@ -325,7 +328,7 @@ private:
     case 13: {
       std::vector<std::string> later;
       for (unsigned n = functions_ - 1U; n > function; --n) {
-        later.push_back("@g" + std::to_string(n));
+        later.push_back((one_in(3) ? std::string("@l") : std::string("@g")) + std::to_string(n));
       }
       if (later.empty()) {
         return external();
@@ -586,7 +589,8 @@ private:
       }
     }
     if (index > 0U && functions_ - index > 1U && one_in(3)) {
-      line("tail_call @g" + std::to_string(index + 1U) + arguments);
+      line((one_in(2) ? std::string("tail_call @l") : std::string("tail_call @g")) + std::to_string(index + 1U) +
+           arguments);
     } else {
       line("ret " + sum + ", $i64");
     }

@@ -970,6 +970,11 @@ private:
       for (const type t : m.results(s.shape)) {
         RELOCO_RETURN_IF_ERROR(long_function::try_add_type(results, t));
       }
+      if (s.kind == symbol_kind::link) {
+        const symbol link = RELOCO_TRY(to.try_add_link(m.name(s), symbol{s.body}));
+        static_cast<void>(link);
+        continue;
+      }
       const symbol added = s.kind == symbol_kind::external
                                ? RELOCO_TRY(to.try_add_external(m.name(s), parameters, results, s.touches))
                                : RELOCO_TRY(to.try_add_function(m.name(s), parameters, results, s.kind));

@@ -220,6 +220,36 @@ func @f(%p: ptr, %n: i8) -> (i8, i1, ptr, ptr) {
   EXPECT_EQ(run(text, {0x12345679, 0xF0}), (numbers{0x79, 1, 0x12345679, 0xF0}));
 }
 
+TEST_F(IrInterpreter, Links) {
+  const module m = parsed(R"(profile kernel.1
+link @next = @one
+func @f(%n: i32) -> i32 { ^e: %x = call @next(%n) %y = add.i32 %x, 100 ret %y }
+func @g(%n: i32) -> i32 { ^e: tail_call @next(%n) }
+func @one(%n: i32) -> i32 { ^e: %x = add.i32 %n, 1 ret %x }
+func @two(%n: i32) -> i32 { ^e: %x = add.i32 %n, 2 ret %x }
+func @wide(%n: i64) -> i32 { ^e: ret 0 }
+)");
+  const auto calls = [&](const std::string &name, std::uint64_t to) {
+    numbers addresses(m.symbols().size());
+    addresses.at(m.find("two").value().index) = 1002;
+    addresses.at(m.find("wide").value().index) = 1003;
+    addresses.at(m.find("next").value().index) = to;
+    interpreter machine(m, no_externals, reloco::default_allocator());
+    machine.set_addresses(addresses);
+    numbers results(1);
+    const numbers arguments{7};
+    const auto end = machine.try_call(m.find(name).value(), arguments, results, 100);
+    return end ? static_cast<int>(results.at(0)) : -1;
+  };
+  EXPECT_EQ(calls("f", 0), 108);
+  EXPECT_EQ(calls("g", 0), 8);
+  EXPECT_EQ(calls("f", 1002), 109);
+  EXPECT_EQ(calls("g", 1002), 9);
+  EXPECT_EQ(calls("g", 1003), -1);
+  EXPECT_EQ(calls("g", 5), -1);
+  EXPECT_EQ(calls("next", 0), -1);
+}
+
 TEST_F(IrInterpreter, IndirectCalls) {
   const module m = parsed(R"(profile kernel.1
 external @twice(i32) -> i32

@@ -168,7 +168,8 @@ MICROJIT_API reloco::optional<symbol> interpreter::function_at(std::uint64_t add
   const symbol_info wanted = m_.symbols()[like.index];
   for (std::uint32_t i = 0; address != 0U && i < addresses_.size() && i < m_.symbols().size(); ++i) {
     const symbol_info found = m_.symbols()[i];
-    const bool same_way = (found.kind == symbol_kind::internal) == (wanted.kind == symbol_kind::internal);
+    const bool same_way =
+        found.kind != symbol_kind::link && is_called_internally(found.kind) == is_called_internally(wanted.kind);
     if (addresses_[i] == address && same_way &&
         detail::same_types(m_.parameters(found.shape), m_.parameters(wanted.shape)) &&
         detail::same_types(m_.results(found.shape), m_.results(wanted.shape))) {
@@ -182,6 +183,15 @@ MICROJIT_API reloco::result<void> interpreter::try_call_from(const instruction &
   symbol callee{word(in, 0)};
   if (is_indirect(in.op)) {
     const reloco::optional<symbol> found = function_at(get(word(in, in.operand_count - std::size_t{1})), callee);
+    if (!found) {
+      return reloco::unexpected(reloco::error::invalid_argument);
+    }
+    callee = found.value();
+  }
+  if (m_.symbols()[callee.index].kind == symbol_kind::link) {
+    const std::uint64_t to = callee.index < addresses_.size() ? addresses_[callee.index] : 0U;
+    const reloco::optional<symbol> found =
+        to != 0U ? function_at(to, callee) : reloco::optional<symbol>(symbol{m_.symbols()[callee.index].body});
     if (!found) {
       return reloco::unexpected(reloco::error::invalid_argument);
     }
@@ -359,7 +369,7 @@ MICROJIT_API reloco::result<void> interpreter::try_step(const instruction &in) n
 MICROJIT_API reloco::result<outcome> interpreter::try_call(symbol callee, reloco::span<const std::uint64_t> arguments,
                                                            reloco::span<std::uint64_t> results,
                                                            std::uint64_t steps) noexcept {
-  if (callee.index >= m_.symbols().size() || m_.symbols()[callee.index].kind == symbol_kind::external) {
+  if (callee.index >= m_.symbols().size() || !has_body(m_.symbols()[callee.index].kind)) {
     return reloco::unexpected(reloco::error::invalid_argument);
   }
   const symbol_info info = m_.symbols()[callee.index];
