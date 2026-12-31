@@ -774,8 +774,8 @@ Registers are then assigned in one pass over the function. If it is free, a valu
 parameter it is passed to, or the one in which it arrives or a call takes it, which saves moves.
 
 Done so far: the IR with its builder, verifier, printer, parser and reference interpreter; the optimizer; the
-generators for x86-64 and Thumb-2 (Cortex-M) with their instruction selection; and a Linux backend. The proposed order
-of the rest: a backend for memory without an MMU; then AArch64, RISC-V and the other 32-bit targets.
+generators for x86-64 and Thumb-2 (Cortex-M) with their instruction selection; and backends for Linux and for systems
+without an MMU. The proposed order of the rest: AArch64, RISC-V and the other 32-bit targets.
 
 ## 14. Decisions
 

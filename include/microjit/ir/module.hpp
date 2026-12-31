@@ -273,7 +273,7 @@ public:
     return reloco::span<const type>(types_).subspan(s.first, s.parameter_count);
   }
   [[nodiscard]] reloco::span<const type> results(signature s) const noexcept RELOCO_LIFETIMEBOUND {
-    return reloco::span<const type>(types_).subspan(std::size_t{s.first} + s.parameter_count, s.result_count);
+    return reloco::span<const type>(types_).subspan(s.first).subspan(s.parameter_count, s.result_count);
   }
   [[nodiscard]] reloco::string_view name(const symbol_info &s) const noexcept RELOCO_LIFETIMEBOUND {
     return reloco::string_view(names_.data(), names_.size()).substr(s.name, s.name_size);

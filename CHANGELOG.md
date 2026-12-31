@@ -8,6 +8,8 @@
 - `ir/text.hpp`: the IR as text, a printer and a parser.
 - `ir/interpreter.hpp`: the reference interpreter, which runs verified IR without generating code.
 - `os/linux.hpp`: the OS backend for Linux programs.
+- `os/flat_memory.hpp`: the backend for systems without an MMU, such as firmware. It needs neither locks nor a system,
+  and cleans the caches of Cortex-M CPUs that have them.
 - `arch/x86_64/encoder.hpp`: machine code for x86-64.
 - `arch/thumb/encoder.hpp`: machine code for Cortex-M from Armv7-M on, in the shortest form.
 - `ir/optimizer.hpp`: an optimizer for any target. It folds constants, shares results, forwards loads and stores by

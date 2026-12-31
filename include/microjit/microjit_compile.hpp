@@ -35,3 +35,4 @@
 #include <microjit/ir/verifier.hpp>
 #include <microjit/os/backend.hpp>
 #include <microjit/os/backend_archetype.hpp>
+#include <microjit/os/flat_memory.hpp>

@@ -32,6 +32,7 @@ foreach(variant header_only shared)
         test_ir_profile.cpp
         test_ir_text.cpp
         test_os_backend.cpp
+        test_os_flat_memory.cpp
         test_thumb_encoder.cpp
         test_x86_64_encoder.cpp
     )
@@ -65,3 +66,44 @@ target_compile_options(jplcz_microjit_freestanding_check PRIVATE
     "$<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wglobal-constructors;-Wexit-time-destructors>"
     "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/freestanding_port.hpp\"")
 target_link_options(jplcz_microjit_freestanding_check PRIVATE -nostdlib "LINKER:--no-undefined")
+
+# The same as real firmware: for a Cortex-M3 without any system, on boards that QEMU emulates (M3, M4 and M7). It is built
+# next to the tests for 32-bit Arm, whose C++ headers it borrows.
+find_program(JPLCZ_MICROJIT_QEMU_SYSTEM_ARM qemu-system-arm)
+if(CMAKE_SYSTEM_PROCESSOR STREQUAL "armv7" AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
+        AND CMAKE_CROSSCOMPILING_EMULATOR AND JPLCZ_MICROJIT_QEMU_SYSTEM_ARM)
+    set(_firmware "${CMAKE_CURRENT_SOURCE_DIR}/firmware")
+    add_executable(jplcz_microjit_make_programs firmware/make_programs.cpp)
+    target_link_libraries(jplcz_microjit_make_programs PRIVATE jplcz_microjit::microjit jplcz_microjit_warnings)
+    set(_programs "${CMAKE_CURRENT_BINARY_DIR}/firmware/programs.inc")
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/firmware")
+    add_custom_command(OUTPUT "${_programs}"
+        COMMAND jplcz_microjit_make_programs "${_programs}" 1 100
+        DEPENDS jplcz_microjit_make_programs VERBATIM)
+
+    enable_language(C)
+    add_executable(jplcz_microjit_firmware firmware/firmware.cpp firmware/startup.c "${_programs}")
+    set_target_properties(jplcz_microjit_firmware PROPERTIES
+        CXX_EXTENSIONS OFF LINK_DEPENDS "${_firmware}/cortex_m.ld")
+    target_link_libraries(jplcz_microjit_firmware PRIVATE jplcz_microjit::microjit jplcz_microjit_warnings)
+    target_include_directories(jplcz_microjit_firmware PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/firmware")
+    # CMake leaves out directories that the compiler already knows, but for this CPU it does not know them.
+    foreach(directory "${_firmware}/libc" ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES})
+        target_compile_options(jplcz_microjit_firmware PRIVATE "SHELL:-isystem \"${directory}\"")
+    endforeach()
+    target_compile_definitions(jplcz_microjit_firmware PRIVATE
+        RELOCO_KERNEL=1 MICROFMT_DISABLE_ASSERT_STDIO=1 _GLIBCXX_NO_ASSERTIONS)
+    set(_cortex_m --target=thumbv7m-none-eabi -mcpu=cortex-m3 -mfloat-abi=soft)
+    target_compile_options(jplcz_microjit_firmware PRIVATE ${_cortex_m} -Os -ffunction-sections -fdata-sections
+        "$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti;-fno-threadsafe-statics>"
+        "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/freestanding_port.hpp\">")
+    target_link_options(jplcz_microjit_firmware PRIVATE ${_cortex_m} -nostdlib -static
+        "LINKER:-T,${_firmware}/cortex_m.ld,--gc-sections")
+    foreach(board mps2-an385 mps2-an386 mps2-an500)
+        add_test(NAME firmware.${board} COMMAND "${JPLCZ_MICROJIT_QEMU_SYSTEM_ARM}" -M ${board} -display none
+            -monitor none -serial none -semihosting-config enable=on,target=native
+            -kernel "$<TARGET_FILE:jplcz_microjit_firmware>")
+        set_tests_properties(firmware.${board} PROPERTIES PASS_REGULAR_EXPRESSION "all programs agree"
+            FAIL_REGULAR_EXPRESSION "FAILED" TIMEOUT 900)
+    endforeach()
+endif()

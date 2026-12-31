@@ -18,8 +18,8 @@ a backend that you can write yourself.
 
 > **Status: early.** IR can be built from C++ or read from text, checked, interpreted, optimized, and compiled for
 > x86-64 with the System V calling convention, and for Cortex-M from Armv7-M on. The code for Cortex-M has only run in
-> an emulator so far. There is a backend for Linux programs, but none for firmware yet. Other architectures, floating
-> point and atomics are still missing.
+> an emulator so far. There are backends for Linux programs and for firmware. Other architectures, floating point and
+> atomics are still missing.
 
 | Document | Covers |
 |---|---|
@@ -74,8 +74,11 @@ Generated code needs executable memory, and how to get it differs between system
 
 Memory that is mapped twice, memory whose protection changes, and a microcontroller without an MMU all fit.
 `microjit/os/backend_archetype.hpp` is a template to copy, and `tests/test_os_backend.cpp` contains the smallest
-port. `static_assert(microjit::os::is_os_backend_v<my_tag>)` tells whether a port is complete. `microjit/os/linux.hpp`
-is the backend for Linux programs.
+port. `static_assert(microjit::os::is_os_backend_v<my_tag>)` tells whether a port is complete.
+
+Two backends exist: `microjit/os/linux.hpp` for Linux programs, and `microjit/os/flat_memory.hpp` for systems without an
+MMU, which puts code into a range of RAM that you set aside. `tests/firmware/` is a complete example of the latter: a
+program for a Cortex-M that compiles IR and runs it, with nothing below it.
 
 ## Development
 
