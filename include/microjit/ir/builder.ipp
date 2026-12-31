@@ -83,6 +83,90 @@ MICROJIT_API value builder::constant(type t, std::uint64_t bits) noexcept {
   return added.value();
 }
 
+MICROJIT_API variable builder::declare(type t) noexcept {
+  if (failed_) {
+    return {};
+  }
+  if (!m_.groups_.contains(required_group(t))) {
+    fail(reloco::error::invalid_argument, "the type is not in the module's profile");
+    return {};
+  }
+  const auto index = static_cast<std::uint32_t>(body().variables_.types.size());
+  if (index >= m_.most_.instructions) {
+    fail(reloco::error::invalid_argument, "the function is too large");
+    return {};
+  }
+  const reloco::result<void> added = body().variables_.types.try_push_back(t);
+  if (!added) {
+    fail(added.error(), "out of memory");
+    return {};
+  }
+  return variable{index};
+}
+
+MICROJIT_API reloco::optional<std::uint32_t> builder::cell_here(variable v) noexcept {
+  if (failed_) {
+    return reloco::nullopt;
+  }
+  if (v.index >= body().variables_.types.size()) {
+    fail(reloco::error::invalid_argument, "not a variable of this function");
+  } else if (has_ended()) {
+    fail(reloco::error::invalid_argument, "the block has ended already");
+  } else if (detail::variable_resolver::is_too_large(m_, body())) {
+    fail(reloco::error::invalid_argument, "the function is too large");
+  } else {
+    const reloco::result<std::uint32_t> cell = body().variables_.try_cell(current_, v.index);
+    if (cell) {
+      return cell.value();
+    }
+    fail(cell.error(), "out of memory");
+  }
+  return reloco::nullopt;
+}
+
+MICROJIT_API void builder::set(variable v, value to) noexcept {
+  const reloco::optional<std::uint32_t> cell = cell_here(v);
+  if (!cell) {
+    return;
+  }
+  if (to.index >= body().values_.size()) {
+    fail(reloco::error::invalid_argument, "an operand is not a value of this function");
+    return;
+  }
+  if (type_of(to) != body().variables_.types[v.index]) {
+    fail(reloco::error::invalid_argument, "a variable is set to a value of another type");
+    return;
+  }
+  const auto at = static_cast<std::uint32_t>(body().instructions_.size());
+  const reloco::result<void> added =
+      body().variables_.sets.try_push_back(detail::variable_set{cell.value(), at, to.index});
+  if (!added) {
+    fail(added.error(), "out of memory");
+    return;
+  }
+  body().variables_.cells[cell.value()].latest = to.index;
+}
+
+MICROJIT_API value builder::get(variable v) noexcept {
+  const reloco::optional<std::uint32_t> cell = cell_here(v);
+  if (!cell) {
+    return {};
+  }
+  if (body().variables_.cells[cell.value()].latest == handle<void>::none) {
+    const auto entered = static_cast<std::uint32_t>(body().values_.size());
+    const reloco::result<void> added =
+        body().try_add_value(value_kind::parameter, body().variables_.types[v.index], current_);
+    if (!added) {
+      fail(added.error(), "out of memory");
+      return {};
+    }
+    body().variables_.cells[cell.value()].latest = entered;
+    body().variables_.cells[cell.value()].entered = entered;
+    body().variables_.cells[cell.value()].read_in = current_;
+  }
+  return value{body().variables_.cells[cell.value()].latest};
+}
+
 MICROJIT_API instruction builder::start(opcode op, type t, std::uint8_t sub, attributes flags) noexcept {
   instruction in;
   in.op = op;
@@ -95,10 +179,9 @@ MICROJIT_API instruction builder::start(opcode op, type t, std::uint8_t sub, att
   }
   in.first_operand = static_cast<std::uint32_t>(body().operands_.size());
   in.first_result = static_cast<std::uint32_t>(body().values_.size());
-  const std::uint32_t last = body().blocks_[current_].last;
   if (in_switch_) {
     fail(reloco::error::invalid_argument, "a switch has not been ended");
-  } else if (last != handle<void>::none && is_terminator(body().instructions_[last].op)) {
+  } else if (has_ended()) {
     fail(reloco::error::invalid_argument, "the block has ended already");
   } else if (body().instructions_.size() >= m_.most_.instructions || in.first_operand >= (1U << 30U)) {
     fail(reloco::error::invalid_argument, "the function is too large");
@@ -356,6 +439,14 @@ MICROJIT_API void builder::trap() noexcept {
 MICROJIT_API reloco::expected<void, problem> builder::finish() noexcept {
   if (in_switch_) {
     fail(reloco::error::invalid_argument, "a switch has not been ended");
+  }
+  if (!failed_ && !body().variables_.types.empty()) {
+    const auto done = detail::try_resolve_variables(m_, function_);
+    if (!done) {
+      failed_ = true;
+      problem_ = done.error();
+    }
+    body().variables_ = detail::variable_table(m_.alloc_);
   }
   if (failed_) {
     return reloco::unexpected(problem_);

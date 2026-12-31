@@ -545,11 +545,16 @@ private:
   /** @brief Replaces the parameters of @p b that are always the same. False if nothing leads there any more. */
   [[nodiscard]] bool enter(std::uint32_t b) noexcept {
     bool entered = false;
+    bool later = false;
     for (std::uint32_t e = last_edge_[b]; e != none; e = edges_[e].next) {
-      entered = entered || (exists(edges_[e]) && visited(f_.instructions_[edges_[e].from].parent));
+      const std::uint32_t from = exists(edges_[e]) ? f_.instructions_[edges_[e].from].parent : b;
+      entered = entered || visited(from);
+      later = later || from != b;
     }
     if (!entered) {
-      return false;
+      // The way from above is gone, but a loop with more than one entry may still come here from below. Nothing is
+      // known then about what it passes.
+      return later && !loops_.regular();
     }
     const block_info info = f_.blocks_[b];
     for (std::uint32_t k = 0; k < info.shape.parameter_count; ++k) {

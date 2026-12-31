@@ -66,6 +66,7 @@ TEST_F(CodegenX86, IndirectCalls) { microjit_test::check_indirect_calls<x86_64>(
 TEST_F(CodegenX86, IndirectExternals) { microjit_test::check_indirect_externals<x86_64>(); }
 TEST_F(CodegenX86, ThreadedCode) { microjit_test::check_threaded_code<x86_64>(); }
 TEST_F(CodegenX86, Links) { microjit_test::check_links<x86_64>(); }
+TEST_F(CodegenX86, Variables) { microjit_test::check_variables<x86_64>(200); }
 TEST_F(CodegenX86, LinkWhileRunning) { microjit_test::check_link_while_running<x86_64>(); }
 TEST_F(CodegenX86, ResultsInMemory) { microjit_test::check_results_in_memory<x86_64>(); }
 TEST_F(CodegenX86, StackSlots) {

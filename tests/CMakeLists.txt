@@ -34,6 +34,7 @@ foreach(variant header_only shared)
         test_ir_optimizer.cpp
         test_ir_profile.cpp
         test_ir_text.cpp
+        test_ir_variables.cpp
         test_os_backend.cpp
         test_os_flat_memory.cpp
         test_riscv_encoder.cpp

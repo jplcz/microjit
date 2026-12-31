@@ -33,4 +33,6 @@
 - `stack_slot`, for memory in the frame of a function, and `ptrtoint` and `inttoptr`.
 - `link @next = @resolver`: calls and tail calls whose target can be changed while the code runs, with
   `placed_code::try_set_link` and `try_reset_link`.
+- `builder::declare`, `set` and `get`: variables, so that a frontend does not have to work out the parameters of blocks.
+- Fixed: the optimizer lost a loop with two entries if one of them turned out never to be taken.
 - `codegen/placement.hpp`: puts generated code into executable memory, through an OS backend.

@@ -91,6 +91,7 @@ TEST_F(CodegenRiscv, IndirectCalls) { microjit_test::check_indirect_calls<riscv6
 TEST_F(CodegenRiscv, IndirectExternals) { microjit_test::check_indirect_externals<riscv64>(); }
 TEST_F(CodegenRiscv, ThreadedCode) { microjit_test::check_threaded_code<riscv64>(); }
 TEST_F(CodegenRiscv, Links) { microjit_test::check_links<riscv64>(); }
+TEST_F(CodegenRiscv, Variables) { microjit_test::check_variables<riscv64>(200); }
 TEST_F(CodegenRiscv, LinkWhileRunning) { microjit_test::check_link_while_running<riscv64>(); }
 TEST_F(CodegenRiscv, ResultsInMemory) { microjit_test::check_results_in_memory<riscv64>(); }
 TEST_F(CodegenRiscv, StackSlots) {

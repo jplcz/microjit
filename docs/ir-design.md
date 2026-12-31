@@ -10,8 +10,7 @@ SPDX-License-Identifier: BSD-2-Clause
 (`eval.hpp`), the module with its builder and verifier (`module.hpp`, `builder.hpp`, `verifier.hpp`), the text format
 (`text.hpp`), the reference interpreter (`interpreter.hpp`) and an optimizer (`optimizer.hpp`). `microjit/codegen/` has
 the code generators for x86-64, AArch64, RISC-V (64 and 32 bits) and Cortex-M. Still missing in these are floating
-point, atomics and builder variables.
-The rest is a proposal.
+point, atomics, and variables with a home in memory (section 9). The rest is a proposal.
 [Section 14](#14-decisions) lists what is decided and what is still open.
 
 This document defines the *input* of microjit: the intermediate representation (IR) that a program hands over to get
@@ -502,23 +501,34 @@ Working out block parameters by hand is tedious. The builder offers mutable **va
 it appends (Braun et al., *Simple and Efficient Construction of Static Single Assignment Form*):
 
 ```cpp
-ir::variable sum = build.declare(ir::type::i32);
-build.set(sum, build.i32(0));
+const ir::variable sum = build.declare(ir::type::i32);
+build.set(sum, build.constant(ir::type::i32, 0));
 ...
-build.set(sum, build.add(build.get(sum), x));   // in any block; parameters appear where they are needed
+const ir::value before = build.get(sum);        // in any block; parameters appear where they are needed
+build.set(sum, build.integer(ir::int_op::add, before, x));
 ```
 
-A variable can have a **home** in memory, such as a guest register in the context:
+`get` gives what was set last on the way to where the builder appends now. Blocks may be filled in any order, a bit here
+and a bit there, and nobody has to say when all the ways to a block are known: `finish` works that out. It adds a
+parameter only to a block where different values meet, and to exit and slow blocks, which can only use what they are
+given. A guard passes the values that hold where it is. A slow block has variables of its own from there on; only its
+result comes back.
+
+If there is a way to a `get` on which nothing was set, `finish` says so, and names the block with the `get`. In a block
+that nothing leads to, variables that are not set there are 0.
+
+The rest of this section is not there yet. A variable could have a **home** in memory, such as a guest register in the
+context:
 
 ```cpp
 ir::variable a0 = build.declare_home(ir::type::i32, ctx, state, 40);   // x10 of the register file
 ```
 
-It is loaded at its first use, kept in a value afterwards, and written back when it has changed: in each exit block that
-`build.guard_exit(...)` makes, before calls whose effects include its region, and before returns. So a recompiler can be
-written as simply as today's engine, one guest instruction at a time with `get` and `set`, and still gets registers
-instead of memory traffic, with precise exits. Homes exist only in the builder. The IR contains plain loads, stores and
-exit blocks.
+It would be loaded at its first use, kept in a value afterwards, and written back when it has changed: in each exit
+block that `build.guard_exit(...)` makes, before calls whose effects include its region, and before returns. So a
+recompiler can be written as simply as today's engine, one guest instruction at a time with `get` and `set`, and still
+gets registers instead of memory traffic, with precise exits. Homes exist only in the builder. The IR contains plain
+loads, stores and exit blocks.
 
 Slow paths work the same way. The frontend says what is plain memory and which engine functions do the rest, once, and
 every guest access goes through it:
@@ -624,7 +634,7 @@ What to notice:
   That is why `%a0` is a parameter of the loop although the loop overwrites it.
 - `%off` does not change in the loop, so the optimizer moves both address checks out of it. The regions tell it that
   the store to `@mem` does not change `@map` or `@ctx`.
-- With builder variables, the frontend writes none of the block parameters or the stores in `^leave` itself.
+- With builder variables, the frontend writes none of the block parameters itself, only the stores in `^leave`.
 
 ### A device register
 

@@ -655,6 +655,27 @@ TEST_F(IrOptimizer, NestedLoops) {
   ret 0)");
 }
 
+// The way from ^e to ^x turns out to be none. ^x, which is looked at before ^y, is still needed, since ^y goes there.
+TEST_F(IrOptimizer, LoopThatLosesOneOfTwoEntries) {
+  const std::string start = "func host @f(%a: i32) -> i32 {\n^e:\n";
+  const std::string loop = R"(
+^x(%n: i32, %same: i32):
+  %n1 = sub.i32 %n, %same
+  br ^y(%n1)
+^y(%m: i32):
+  %odd = and.i32 %m, 1
+  %is_odd = icmp.ne.i32 %odd, 0
+  br_if %is_odd, ^x(%m, 3), ^z
+^z:
+  ret %m
+})";
+  const std::string direct = optimized(start + "br ^y(%a)" + loop);
+  EXPECT_NE(direct.find("br_if"), std::string::npos);
+  const std::string zero = "%zero = xor.i32 %a, %a ";
+  EXPECT_EQ(optimized(start + zero + "%c = icmp.ne.i32 %zero, 0 br_if %c, ^x(%a, 5), ^y(%a)" + loop), direct);
+  EXPECT_EQ(optimized(start + zero + "%c = icmp.eq.i32 %zero, 0 br_if %c, ^y(%a), ^x(%a, 5)" + loop), direct);
+}
+
 TEST_F(IrOptimizer, RefusesWhatIsNoFunction) {
   ir::module m = parsed(head + "func @f() { ^e: ret }");
   EXPECT_FALSE(ir::try_optimize(m, m.find("pure").value(), reloco::default_allocator()).has_value());

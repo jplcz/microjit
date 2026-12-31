@@ -12,6 +12,7 @@
 
 #include "program_runner.hpp"
 #include "random_program.hpp"
+#include "random_variables.hpp"
 
 #include <microjit/codegen/placement.hpp>
 #include <microjit/ir/eval.hpp>
@@ -33,6 +34,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
@@ -1053,6 +1055,27 @@ template <class Target> void check_long_function() {
   text += "ret %x1500 }";
   const compiled<Target> c(text);
   EXPECT_EQ(c.template function<std::uint64_t(std::uint64_t)>("f")(5), expected);
+}
+
+/// Functions that a builder has made from variables, before any optimization.
+template <class Target> void check_variables(std::uint32_t most) {
+  const seeds chosen = seeds_to_test(most);
+  for (std::uint32_t i = 0; i < chosen.count; ++i) {
+    const std::uint32_t seed = chosen.first + i;
+    const variable_program program(seed);
+    ir::module m = ir::module::try_create(reloco::default_allocator(), ir::profiles::kernel_1).value();
+    ASSERT_STREQ(program.build(m, seed), "fine") << "seed " << seed;
+    const compiled<Target> c(std::move(m));
+    const auto f = c.template function<std::uint64_t(std::uint64_t, std::uint64_t, std::uint64_t)>("f");
+    std::mt19937_64 random(seed);
+    for (int round = 0; round < 6; ++round) {
+      const std::uint64_t a = random();
+      const std::uint64_t b = random() % 8U;
+      const std::uint64_t d = random() % 3U;
+      const std::vector<std::uint64_t> arguments{a, b, d};
+      ASSERT_EQ(f(a, b, d), program.run(arguments)) << "seed " << seed << ", round " << round;
+    }
+  }
 }
 
 /// Runs random programs, as they are and optimized; `options_for(seed)` are the options for one.

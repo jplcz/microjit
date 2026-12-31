@@ -18,6 +18,7 @@
 
 #include <reloco/allocator.hpp>
 #include <reloco/error.hpp>
+#include <reloco/flat_hash_map.hpp>
 #include <reloco/lifetime.hpp>
 #include <reloco/optional.hpp>
 #include <reloco/span.hpp>
@@ -32,6 +33,7 @@ namespace microjit::ir {
 namespace detail {
 class function_optimizer;
 class loop_optimizer;
+class variable_resolver;
 class long_lowering;
 } // namespace detail
 
@@ -228,11 +230,78 @@ struct limits {
   std::uint32_t symbols = 1U << 12U;
 };
 
+/** @brief Something that a `builder` remembers a value for, which may be another one at each place. */
+using variable = handle<struct variable_tag>;
+
+namespace detail {
+
+/** @brief One variable in one block. */
+struct variable_cell {
+  static constexpr std::uint32_t none = handle<void>::none;
+
+  std::uint32_t in = 0;
+  std::uint32_t of = 0;
+  std::uint32_t latest = none;  ///< Its value where the block is appended to; none if that is not known yet.
+  std::uint32_t entered = none; ///< Stands for its value at the start of the block, if something needs that.
+  std::uint32_t read_in = none; ///< A block with the `get` that needs `entered`.
+  std::uint32_t first_set = 0;  ///< Its part of the sorted `variable_set`s, once they are.
+  std::uint32_t set_count = 0;
+};
+
+/** @brief From the instruction @p at on, which may not be there yet, the variable of @p cell is @p to in its block. */
+struct variable_set {
+  std::uint32_t cell = 0;
+  std::uint32_t at = 0;
+  std::uint32_t to = 0;
+};
+
+/** @brief What a `builder` knows about the variables of a function that is not finished. */
+class RELOCO_OWNER variable_table {
+public:
+  explicit variable_table(reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept
+      : types(alloc), cells(alloc), sets(alloc), numbers_(alloc) {}
+
+  /** @brief The index of the cell of @p v in @p b, which is added if it is new. */
+  [[nodiscard]] reloco::result<std::uint32_t> try_cell(std::uint32_t b, std::uint32_t v) noexcept {
+    const std::uint64_t key = std::uint64_t{b} << 32U | v;
+    if (const auto found = numbers_.try_at(key); found) {
+      return found.value();
+    }
+    const auto index = static_cast<std::uint32_t>(cells.size());
+    variable_cell added;
+    added.in = b;
+    added.of = v;
+    RELOCO_RETURN_IF_ERROR(cells.try_push_back(added));
+    const auto listed = numbers_.try_insert(key, index);
+    if (!listed) {
+      return reloco::unexpected(listed.error());
+    }
+    return index;
+  }
+
+  reloco::vector<type> types; ///< By variable.
+  reloco::vector<variable_cell> cells;
+  reloco::vector<variable_set> sets; ///< In the order in which they were made.
+
+private:
+  struct mixed {
+    [[nodiscard]] std::size_t operator()(std::uint64_t key) const noexcept {
+      const std::uint64_t product = key * 0x9E3779B97F4A7C15U;
+      return static_cast<std::size_t>(product ^ product >> 32U);
+    }
+  };
+
+  reloco::flat_hash_map<std::uint64_t, std::uint32_t, mixed> numbers_; ///< By block and variable.
+};
+
+} // namespace detail
+
 /** @brief The body of one function. Block 0 is the entry; its parameters are the function's. */
 class RELOCO_OWNER function {
 public:
   explicit function(reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, symbol self) noexcept
-      : self_(self), blocks_(alloc), instructions_(alloc), values_(alloc), constants_(alloc), operands_(alloc) {}
+      : self_(self), blocks_(alloc), instructions_(alloc), values_(alloc), constants_(alloc), operands_(alloc),
+        variables_(alloc) {}
 
   [[nodiscard]] symbol self() const noexcept { return self_; }
   [[nodiscard]] reloco::span<const block_info> blocks() const noexcept RELOCO_LIFETIMEBOUND { return blocks_; }
@@ -251,6 +320,7 @@ private:
   friend class builder;
   friend class detail::function_optimizer;
   friend class detail::loop_optimizer;
+  friend class detail::variable_resolver;
 
   [[nodiscard]] reloco::result<void> try_add_value(value_kind kind, type t, std::uint32_t definition) noexcept {
     return values_.try_push_back(value_info{definition, t, kind});
@@ -269,6 +339,7 @@ private:
   reloco::vector<value_info> values_;
   reloco::vector<std::uint64_t> constants_;
   reloco::vector<std::uint32_t> operands_;
+  detail::variable_table variables_; ///< Nothing once `builder::finish` is done.
 };
 
 /** @brief Regions, externals and functions that are compiled together. All memory comes from the given allocator. */
@@ -329,6 +400,7 @@ private:
   friend class builder;
   friend class detail::function_optimizer;
   friend class detail::loop_optimizer;
+  friend class detail::variable_resolver;
   friend class detail::long_lowering;
 
   explicit module(reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, const profile &p, group_set groups,

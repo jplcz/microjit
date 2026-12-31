@@ -22,6 +22,7 @@
 #include <reloco/error.hpp>
 #include <reloco/expected.hpp>
 #include <reloco/lifetime.hpp>
+#include <reloco/optional.hpp>
 #include <reloco/span.hpp>
 
 #include <cstdint>
@@ -90,6 +91,19 @@ public:
   [[nodiscard]] MICROJIT_API value parameter(block b, std::uint32_t index) const noexcept;
   /** @brief A constant of an integer type, or a pointer or float by its bits. */
   [[nodiscard]] MICROJIT_API value constant(type t, std::uint64_t bits) noexcept;
+
+  /**
+   * @brief A variable, which `set` gives a value and `get` reads, in any block and in any order of the blocks.
+   *
+   * `get` gives the last value that was set on the way to where the builder appends now. `finish` adds parameters to
+   * the blocks where different values meet, and passes them. Every way to a `get` has to go through a `set`.
+   *
+   * An exit or slow block has the values from where it is entered. What a slow block sets does not come back with
+   * `resume`; only its result does.
+   */
+  [[nodiscard]] MICROJIT_API variable declare(type t) noexcept;
+  MICROJIT_API void set(variable v, value to) noexcept;
+  [[nodiscard]] MICROJIT_API value get(variable v) noexcept;
 
   [[nodiscard]] value integer(int_op op, value a, value b) noexcept {
     return one(opcode::integer, type_of(a), static_cast<std::uint8_t>(op), {a, b}, type_of(a));
@@ -183,7 +197,11 @@ public:
   MICROJIT_API void resume(value_list values = {}) noexcept;
   MICROJIT_API void trap() noexcept;
 
-  /** @brief The first problem while building or, if there was none, the first one that `verify` finds. */
+  /**
+   * @brief The first problem while building or, if there was none, the first one that `verify` finds.
+   *
+   * If there are variables, they are gone after it, and values from before, also parameters, may have other numbers.
+   */
   [[nodiscard]] MICROJIT_API reloco::expected<void, problem> finish() noexcept;
 
   /** @brief Nothing has gone wrong yet. */
@@ -199,6 +217,12 @@ public:
   [[nodiscard]] MICROJIT_API type type_of(value v) const noexcept;
 
 private:
+  /** @brief The cell of @p v in the current block; none, with a problem, if it cannot be used there. */
+  [[nodiscard]] MICROJIT_API reloco::optional<std::uint32_t> cell_here(variable v) noexcept;
+  [[nodiscard]] bool has_ended() const noexcept {
+    const std::uint32_t last = body().blocks_[current_].last;
+    return last != handle<void>::none && is_terminator(body().instructions_[last].op);
+  }
   MICROJIT_API void fail(reloco::error code, const char *RELOCO_STATIC_STR message) noexcept;
   // An instruction is made by starting it, adding its operands and results, and ending it.
   [[nodiscard]] MICROJIT_API value call_with(opcode op, symbol callee, value address, value_list arguments) noexcept;
@@ -225,6 +249,8 @@ private:
 };
 
 #if MICROJIT_SHARED_PROVIDE_DEFINITIONS
+#include "builder_variables.ipp"
+// Uses the one above.
 #include "builder.ipp"
 #endif
 
