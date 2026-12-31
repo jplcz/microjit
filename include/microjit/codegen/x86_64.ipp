@@ -158,6 +158,8 @@ public:
   }
 
 private:
+  friend switch_writer<function_generator, label>;
+
   // --- Errors ---
 
   void fail(reloco::error code, const char *RELOCO_STATIC_STR message) noexcept {
@@ -1233,9 +1235,13 @@ private:
 
   /** @brief Jumps to a target if @p c holds, through a stub if that needs moves. */
   void go_to_if(cond c, const ir::instruction &in, std::uint32_t at) noexcept {
+    const label to = label_of(in, at);
+    e_.jump_if(c, to);
+  }
+  /** @brief Where to jump for the target at the operand @p at: the block, or a stub if that needs moves. */
+  [[nodiscard]] label label_of(const ir::instruction &in, std::uint32_t at) noexcept {
     if (!needs_moves(in, at)) {
-      e_.jump_if(c, blocks_[word(in, at)]);
-      return;
+      return blocks_[word(in, at)];
     }
     stub s;
     s.from = e_.new_label();
@@ -1243,8 +1249,67 @@ private:
     s.target = at;
     const auto added = stubs_.try_push_back(s);
     check(added);
-    e_.jump_if(c, s.from);
+    return s.from;
   }
+
+  // --- Many ways: see `switching.hpp` ---
+
+  void many_ways(const ir::instruction &in) noexcept {
+    const ir::function &f = f_;
+    const reloco::allocator_ref alloc = blocks_.get_allocator();
+    const auto written = try_write_switch<label>(*this, f, in, alloc);
+    check(written);
+  }
+  [[nodiscard]] reg switched(const ir::instruction &in) noexcept { return in_some_register(operand(in, 0), reg::rax); }
+  void jump_if_equal(reg r, type t, std::uint64_t n, label l) noexcept {
+    compare_with(r, t, n);
+    e_.jump_if(cond::equal, l);
+  }
+  void jump_if_below(reg r, type t, std::uint64_t n, label l) noexcept {
+    compare_with(r, t, n);
+    e_.jump_if(cond::below, l);
+  }
+  /** @brief Small values are held in 32 bits, extended with zeros. */
+  void compare_with(reg r, type t, std::uint64_t n) noexcept {
+    const width w = wide(width_of(t));
+    place by;
+    by.bits = n;
+    if (n == 0U) {
+      e_.test(w, r, r);
+    } else {
+      alu(alu_op::cmp, w, r, by, reg::rcx);
+    }
+  }
+  void jump_into(reg r, type t, const jump_table &table, label otherwise) noexcept {
+    const width w = wide(width_of(t));
+    reg index = r;
+    if (table.first != 0U) {
+      place by;
+      by.bits = table.first;
+      e_.move(w, reg::rdx, r); // r may be rax, and is still needed
+      alu(alu_op::sub, w, reg::rdx, by, reg::rcx);
+      index = reg::rdx;
+    }
+    if (!table.complete) {
+      compare_with(index, t, std::uint64_t{table.entries} - 1U);
+      e_.jump_if(cond::above, otherwise);
+    }
+    constexpr std::size_t lea = 7;
+    constexpr std::size_t rest = 4 + 2; // of the next two instructions
+    const std::size_t after = e_.size() + lea;
+    const std::size_t entries = (after + rest + table_entry_size - 1U) / table_entry_size * table_entry_size;
+    e_.load_address_after(reg::rcx, static_cast<std::int32_t>(entries - after));
+    e_.load_address(width::w64, reg::rcx, memory{reg::rcx, 0, index, 3});
+    e_.jump(reg::rcx);
+    e_.align(table_entry_size);
+  }
+  static constexpr std::size_t table_entry_size = 8;
+  void table_entry(label l) noexcept {
+    e_.jump(l); // 2 or 5 bytes
+    e_.align(table_entry_size);
+  }
+  void between_instructions() noexcept {}
+  void after_jump() noexcept {}
 
   void branch(const ir::instruction &in) noexcept {
     const cond c = condition(word(in, 0));
@@ -1386,6 +1451,8 @@ private:
       return go_to(in, 0);
     case opcode::br_if:
       return branch(in);
+    case opcode::switch_:
+      return many_ways(in);
     case opcode::ret:
       return ret(in);
     case opcode::tail_call:

@@ -117,6 +117,7 @@ public:
 
 private:
   friend generator_base;
+  friend switch_writer<function_generator, label>;
 
   [[nodiscard]] static constexpr selection_rules rules() noexcept { return what_instructions_do(); }
 
@@ -999,6 +1000,40 @@ private:
   // --- What generator_base asks for ---
 
   void jump_if(cond c, label l) noexcept { e_.jump_if(c, l); }
+
+  // --- Many ways: see `switching.hpp` ---
+
+  [[nodiscard]] reg switched(const ir::instruction &in) noexcept { return in_some_register(operand(in, 0), work); }
+  void jump_if_equal(reg r, type, std::uint64_t n, label l) noexcept {
+    compare_with(r, number(static_cast<std::uint32_t>(n)), work_2);
+    e_.jump_if(cond::equal, l);
+  }
+  void jump_if_below(reg r, type, std::uint64_t n, label l) noexcept {
+    compare_with(r, number(static_cast<std::uint32_t>(n)), work_2);
+    e_.jump_if(cond::below, l);
+  }
+  void jump_into(reg r, type, const jump_table &table, label otherwise) noexcept {
+    const auto first = static_cast<std::uint32_t>(table.first);
+    reg index = r;
+    if (first != 0U) {
+      if (arch::thumb::can_add(first)) {
+        e_.alu(alu_op::sub, flags::any, work_3, r, first);
+      } else {
+        const reg by = in_some_register(number(first), work_2);
+        e_.alu(alu_op::sub, flags::any, work_3, r, by);
+      }
+      index = work_3;
+    }
+    if (!table.complete) {
+      e_.compare(index, table.entries - 1U);
+      e_.jump_if(cond::above, otherwise);
+    }
+    // The table is after three instructions of 10 bytes; the lowest bit says that it is Thumb code.
+    e_.address_after(work_2, 10U + 1U);
+    e_.alu(alu_op::add, flags::any, work_2, work_2, shifted{index, shift_op::lsl, 2});
+    e_.jump(work_2);
+  }
+  void table_entry(label l) noexcept { e_.jump_long(l); }
   void note_site(std::uint32_t which) noexcept {
     e_.move_immediate(work, which, flags::any);
     e_.store(access::w32, work, reg::sp, site_number());
@@ -1174,6 +1209,8 @@ private:
       return go_to(in, 0);
     case opcode::br_if:
       return branch(in);
+    case opcode::switch_:
+      return many_ways(in);
     case opcode::ret:
       return ret(in);
     case opcode::tail_call:

@@ -96,7 +96,9 @@ MICROJIT_API instruction builder::start(opcode op, type t, std::uint8_t sub, att
   in.first_operand = static_cast<std::uint32_t>(body().operands_.size());
   in.first_result = static_cast<std::uint32_t>(body().values_.size());
   const std::uint32_t last = body().blocks_[current_].last;
-  if (last != handle<void>::none && is_terminator(body().instructions_[last].op)) {
+  if (in_switch_) {
+    fail(reloco::error::invalid_argument, "a switch has not been ended");
+  } else if (last != handle<void>::none && is_terminator(body().instructions_[last].op)) {
     fail(reloco::error::invalid_argument, "the block has ended already");
   } else if (body().instructions_.size() >= m_.most_.instructions || in.first_operand >= (1U << 30U)) {
     fail(reloco::error::invalid_argument, "the function is too large");
@@ -271,6 +273,35 @@ MICROJIT_API void builder::br_if(value condition, block then, value_list then_ar
   end(in);
 }
 
+MICROJIT_API void builder::begin_switch(value v, block otherwise, value_list arguments) noexcept {
+  switch_ = start(opcode::switch_, type_of(v));
+  in_switch_ = true;
+  word(v.index);
+  target(otherwise, arguments);
+}
+
+MICROJIT_API void builder::add_case(std::uint64_t number, block to, value_list arguments) noexcept {
+  if (!in_switch_) {
+    fail(reloco::error::invalid_argument, "a case needs a switch");
+    return;
+  }
+  word(static_cast<std::uint32_t>(number & 0xFFFFFFFFU));
+  word(static_cast<std::uint32_t>(number >> 32U));
+  target(to, arguments);
+}
+
+MICROJIT_API void builder::end_switch() noexcept {
+  if (!in_switch_) {
+    fail(reloco::error::invalid_argument, "there is no switch to end");
+    return;
+  }
+  in_switch_ = false;
+  if (!failed_) {
+    switch_.first_result = static_cast<std::uint32_t>(body().values_.size()); // constants may have been added
+  }
+  end(switch_);
+}
+
 MICROJIT_API void builder::ret(value_list values) noexcept {
   const instruction in = start(opcode::ret, type::i32);
   words(values);
@@ -296,6 +327,9 @@ MICROJIT_API void builder::trap() noexcept {
 }
 
 MICROJIT_API reloco::expected<void, problem> builder::finish() noexcept {
+  if (in_switch_) {
+    fail(reloco::error::invalid_argument, "a switch has not been ended");
+  }
   if (failed_) {
     return reloco::unexpected(problem_);
   }

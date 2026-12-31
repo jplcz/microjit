@@ -75,6 +75,8 @@ TEST_F(RiscvEncoder, Instructions) {
   check(width::w64, [](encoder &e) { e.store(access::w64, reg::ra, reg::sp, 2040); }, "233c117e", "sd ra, 2040(sp)");
   check(width::w64, [](encoder &e) { e.store(access::u8, reg::a0, reg::a1, -33); }, "a38fa5fc", "sb a0, -33(a1)");
   check(width::w64, [](encoder &e) { e.jump(reg::t6); }, "67800f00", "jr t6");
+  check(width::w64, [](encoder &e) { e.address_here(reg::t5); }, "170f0000", "auipc t5, 0");
+  check(width::w64, [](encoder &e) { e.jump(reg::t5, 12); }, "6700cf00", "jr 12(t5)");
   check(width::w64, [](encoder &e) { e.call(reg::t6); }, "e7800f00", "jalr t6");
   check(width::w64, [](encoder &e) { e.ret(); }, "67800000", "ret");
   check(width::w64, [](encoder &e) { e.trap(); }, "731000c0", "unimp");

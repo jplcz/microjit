@@ -86,7 +86,7 @@ struct cell {
 }
 [[nodiscard]] constexpr bool has_targets(const instruction &in) noexcept {
   return in.flags.contains(attribute::has_slow) || in.op == opcode::detour || in.op == opcode::guard ||
-         in.op == opcode::br || in.op == opcode::br_if;
+         in.op == opcode::br || in.op == opcode::br_if || in.op == opcode::switch_;
 }
 
 /** @brief The loops of a function and how they are nested. A loop has the number of its header, a block. */
@@ -165,6 +165,8 @@ public:
   [[nodiscard]] std::uint64_t writes(std::uint32_t h) const noexcept { return writes_[h]; }
 
 private:
+  static constexpr std::size_t most_operands = 4096;
+
   struct edge {
     std::uint32_t from = none;
     std::uint32_t next = none;
@@ -178,11 +180,16 @@ private:
 
   [[nodiscard]] reloco::result<void> try_add_edges(const function &f, std::uint32_t b) noexcept {
     const instruction last = f.instructions()[f.blocks()[b].last];
-    if (last.op != opcode::br && last.op != opcode::br_if) {
+    if (last.op != opcode::br && last.op != opcode::br_if && last.op != opcode::switch_) {
       return {};
     }
+    if (last.operand_count > most_operands) {
+      regular_ = false; // with cells passed to each target it might become too long
+      return {};
+    }
+    const std::size_t between = last.op == opcode::switch_ ? 4U : 2U; // with the number of the case
     const reloco::span<const std::uint32_t> words = f.operands(last);
-    for (std::size_t at = first_target(last); at < words.size(); at += 2U + std::size_t{words[at + 1U]}) {
+    for (std::size_t at = first_target(last); at < words.size(); at += between + std::size_t{words[at + 1U]}) {
       const std::uint32_t to = words[at];
       RELOCO_RETURN_IF_ERROR(edges_.try_push_back(edge{b, last_edge_[to]}));
       last_edge_[to] = static_cast<std::uint32_t>(edges_.size() - 1U);
@@ -284,7 +291,8 @@ public:
       : m_(m), f_(f), made_(alloc, f.self()), alloc_(alloc), loops_(alloc), layout_(alloc), slow_writes_(alloc),
         moved_to_(alloc), next_moved_(alloc), first_moved_(alloc), last_moved_(alloc), moved_count_(alloc),
         plan_of_(alloc), plans_(alloc), cells_(alloc), candidates_(alloc), costed_(alloc), at_(alloc), before_(alloc),
-        new_values_(alloc), current_(alloc), last_copy_(alloc), copies_(alloc), words_(alloc), types_(alloc) {}
+        new_values_(alloc), current_(alloc), last_copy_(alloc), copies_(alloc), words_(alloc), ways_(alloc),
+        types_(alloc) {}
 
   /** @brief Makes a better function. Every block of the old one can be reached. False if there is nothing to do. */
   [[nodiscard]] reloco::result<bool> try_run() noexcept {
@@ -838,6 +846,9 @@ private:
       }
       return {};
     }
+    if (in.op == opcode::switch_) {
+      return try_write_switch(in, at, p);
+    }
     const std::size_t targets = has_targets(in) ? first_target(in) : in.operand_count;
     // Blocks on the way out are written first, since they use `words_`, too.
     const std::uint32_t first = targets < in.operand_count ? RELOCO_TRY(try_find_target(in, targets, p)) : none;
@@ -857,6 +868,27 @@ private:
     }
     if (second != none) {
       RELOCO_RETURN_IF_ERROR(try_add_target(in, other, second, p));
+    }
+    return try_append(in, at);
+  }
+
+  [[nodiscard]] reloco::result<void> try_write_switch(const instruction &in, std::uint32_t at,
+                                                      std::uint32_t p) noexcept {
+    // As above, blocks on the way out are written first.
+    ways_.clear();
+    for (std::size_t k = 1; k < in.operand_count; k = next_case(f_.operands(in), k)) {
+      const std::uint32_t to = RELOCO_TRY(try_find_target(in, k, p));
+      RELOCO_RETURN_IF_ERROR(ways_.try_push_back(to));
+    }
+    words_.clear();
+    RELOCO_RETURN_IF_ERROR(try_add_word(new_values_[word(in, 0)]));
+    std::size_t way = 0;
+    for (std::size_t k = 1; k < in.operand_count; k = next_case(f_.operands(in), k)) {
+      if (k > 1U) {
+        RELOCO_RETURN_IF_ERROR(try_add_word(word(in, k - 2U)));
+        RELOCO_RETURN_IF_ERROR(try_add_word(word(in, k - 1U)));
+      }
+      RELOCO_RETURN_IF_ERROR(try_add_target(in, k, ways_[way++], p));
     }
     return try_append(in, at);
   }
@@ -949,6 +981,7 @@ private:
   reloco::vector<std::uint32_t> last_copy_; ///< By block, of the list of copies.
   reloco::vector<copy> copies_;
   reloco::vector<std::uint32_t> words_;
+  reloco::vector<std::uint32_t> ways_; ///< The new targets of a `switch_`.
   reloco::vector<type> types_;
 };
 

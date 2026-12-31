@@ -149,6 +149,74 @@ TEST_F(IrBuilder, RefusesFloatsInAKernel) {
   EXPECT_STREQ(wrong(build), "the type is not in the module's profile");
 }
 
+TEST_F(IrBuilder, Switch) {
+  const symbol self = add("choose", {type::i32}, {type::i64});
+  builder build(m, self);
+  const types one{type::i64};
+  const block end = build.add_block(block_kind::normal, one);
+  const value first = build.constant(type::i64, 1);
+  build.begin_switch(build.parameter(0), end, {first});
+  const value second = build.constant(type::i64, 2); // also while the cases are added
+  build.add_case(3, end, {second});
+  const value third = build.constant(type::i64, 3);
+  build.add_case(0xFFFFFFFFU, end, {third});
+  build.end_switch();
+  build.switch_to(end);
+  build.ret({build.parameter(end, 0)});
+  EXPECT_STREQ(wrong(build), "");
+  const function &f = m.functions()[0];
+  EXPECT_EQ(f.instructions()[0].result_count, 0U);
+  EXPECT_EQ(f.operands(f.instructions()[0]).size(), 14U);
+}
+
+TEST_F(IrBuilder, RefusesWrongSwitches) {
+  const auto of = [&](type t, std::vector<std::uint64_t> cases) {
+    return [&, t, cases](builder &b) {
+      const block to = b.add_block();
+      const value v = b.constant(t, 0);
+      b.begin_switch(v, to);
+      for (const std::uint64_t each : cases) {
+        b.add_case(each, to);
+      }
+      b.end_switch();
+      b.switch_to(to);
+      b.ret();
+    };
+  };
+  refuses("", of(type::i8, {0, 255}));
+  refuses("", of(type::i1, {}));
+  refuses("the cases of a switch must ascend, as unsigned numbers", of(type::i32, {5, 5}));
+  refuses("the cases of a switch must ascend, as unsigned numbers", of(type::i64, {~std::uint64_t{0}, 0}));
+  refuses("a case does not fit the type of the switch", of(type::i8, {256}));
+  refuses("the operation is for integers", of(type::ptr, {0}));
+  refuses("a case needs a switch", [](builder &b) { b.add_case(0, block{0}); });
+  refuses("there is no switch to end", [](builder &b) { b.end_switch(); });
+  refuses("the entry block cannot be a target", [](builder &b) {
+    b.begin_switch(b.parameter(2), block{0});
+    b.end_switch();
+  });
+  const auto starts = [](builder &b) {
+    const block to = b.add_block();
+    b.switch_to(to);
+    b.ret();
+    b.switch_to(block{0});
+    b.begin_switch(b.parameter(2), to);
+  };
+  refuses("a switch has not been ended", starts);
+  refuses("a switch has not been ended", [&](builder &b) {
+    starts(b);
+    b.ret();
+  });
+  refuses("an exit or slow block does not branch", [](builder &b) {
+    const block out = b.add_block(block_kind::exit);
+    b.guard(b.parameter(1), out, {});
+    b.ret();
+    b.switch_to(out);
+    b.begin_switch(b.parameter(2), out);
+    b.end_switch();
+  });
+}
+
 TEST_F(IrBuilder, RefusesMistakes) {
   const symbol host = add("host", {}, {}, symbol_kind::host);
   const types word{type::i32};

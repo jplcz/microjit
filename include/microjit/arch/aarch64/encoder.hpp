@@ -151,6 +151,9 @@ public:
   /** @brief The 8 bytes at @p from, less than 1 MiB away. */
   void load_word(reg to, label from) noexcept { refer(0x58000000U | number(to), from); }
 
+  /** @brief The address of this instruction plus @p bytes, a multiple of 4 below 1 MiB. */
+  void address_after(reg to, std::uint32_t bytes) noexcept { put(0x10000000U | bytes / 4U << 5U | number(to)); }
+
   // --- Arithmetic ---
 
   void sum(sum_op op, width w, reg to, reg a, shifted b) noexcept {

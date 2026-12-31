@@ -146,6 +146,15 @@ public:
   MICROJIT_API void br(block to, value_list arguments = {}) noexcept;
   MICROJIT_API void br_if(value condition, block then, value_list then_arguments, block otherwise,
                           value_list otherwise_arguments) noexcept;
+  /**
+   * @brief Goes where @p v says: to the case with its number, or else to @p otherwise.
+   *
+   * `add_case` follows for each case, and then `end_switch`. The numbers have to ascend, as unsigned ones of the type
+   * of @p v; for a signed type, those of negative numbers come last.
+   */
+  MICROJIT_API void begin_switch(value v, block otherwise, value_list arguments = {}) noexcept;
+  MICROJIT_API void add_case(std::uint64_t number, block to, value_list arguments = {}) noexcept;
+  MICROJIT_API void end_switch() noexcept;
   MICROJIT_API void ret(value_list values = {}) noexcept;
   MICROJIT_API void tail_call(symbol callee, value_list arguments) noexcept;
   MICROJIT_API void resume(value_list values = {}) noexcept;
@@ -185,7 +194,9 @@ private:
   module &m_;
   std::uint32_t function_ = 0;
   std::uint32_t current_ = 0;
+  bool in_switch_ = false; ///< `switch_` is not in its block yet.
   bool failed_ = false;
+  instruction switch_{};
   problem problem_{};
 };
 

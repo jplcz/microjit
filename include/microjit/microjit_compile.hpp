@@ -25,6 +25,7 @@
 #include <microjit/codegen/machine_code.hpp>
 #include <microjit/codegen/riscv.hpp>
 #include <microjit/codegen/selection.hpp>
+#include <microjit/codegen/switching.hpp>
 #include <microjit/codegen/thumb.hpp>
 #include <microjit/codegen/x86_64.hpp>
 #include <microjit/detail/compat.hpp>

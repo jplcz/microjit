@@ -105,6 +105,14 @@ TEST_F(X86Encoder, Instructions) {
   }
   {
     encoder e = fresh();
+    e.load_address_after(reg::rcx, 16);
+    e.load_address_after(reg::r9, -2);
+    EXPECT_EQ(hex(e), "488d0d10000000"
+                      "4c8d0dfeffffff")
+        << "lea rcx, [rip + 16]; lea r9, [rip - 2]";
+  }
+  {
+    encoder e = fresh();
     e.zero_extend(width::w8, reg::rax, reg::rdi);
     EXPECT_EQ(hex(e), "400fb6c7") << "movzx eax, dil";
   }

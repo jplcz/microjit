@@ -72,6 +72,7 @@ enum class opcode : std::uint8_t {
   source,    ///< A position of the frontend's, for what follows.
   br,        ///< target. This and what follows end a block.
   br_if,     ///< condition, target, target.
+  switch_,   ///< value, target; then for each case the lower and the upper half of its number, target.
   ret,       ///< values.
   tail_call, ///< symbol, arguments.
   resume,    ///< values.
@@ -327,6 +328,7 @@ public:
     }
   }
   void rest() noexcept { values(words_.size() - at_); }
+  [[nodiscard]] bool at_end() const noexcept { return at_ >= words_.size(); }
   void target() noexcept {
     const std::size_t at = at_;
     const std::uint32_t count = words_[at + 1U];
@@ -380,6 +382,14 @@ void visit_operand_places(reloco::span<const std::uint32_t> words, const instruc
     walk.target();
     walk.target();
     return;
+  case opcode::switch_:
+    walk.values(1);
+    walk.target();
+    while (!walk.at_end()) {
+      walk.skip(2);
+      walk.target();
+    }
+    return;
   case opcode::source:
     return;
   case opcode::call:
@@ -391,6 +401,18 @@ void visit_operand_places(reloco::span<const std::uint32_t> words, const instruc
     walk.rest();
     return;
   }
+}
+
+/** @brief The number of the case of a `switch_` whose target is the operand @p at. */
+[[nodiscard]] constexpr std::uint64_t case_number(reloco::span<const std::uint32_t> words, std::size_t at) noexcept {
+  return words[at - 2U] | static_cast<std::uint64_t>(words[at - 1U]) << 32U;
+}
+
+/** @brief Where the target after the one at the operand @p at of a `switch_` is; the first, at 1, is the default. */
+[[nodiscard]] constexpr std::size_t next_case(reloco::span<const std::uint32_t> words, std::size_t at) noexcept {
+  const std::size_t left = words.size() - at;
+  const std::size_t passed = words[at + 1U];
+  return left > 4U && passed < left - 4U ? at + 4U + passed : words.size();
 }
 
 /** @brief Calls @p on_value with each value that @p in uses, and @p on_target with each block it may go to and the

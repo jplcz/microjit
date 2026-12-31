@@ -17,10 +17,10 @@ inline constexpr reloco::array<reloco::string_view, 10> cond_names{
     {"eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge"}};
 inline constexpr reloco::array<reloco::string_view, 4> overflow_names{
     {"sadd_overflow", "ssub_overflow", "smul_overflow", "umul_overflow"}};
-inline constexpr reloco::array<reloco::string_view, 23> opcode_names{
-    {"",      "",      "icmp",   "",         "add_carry", "sub_borrow", "select", "zext",
-     "sext",  "trunc", "ptradd", "ptradd_s", "load",      "store",      "detour", "call",
-     "guard", "src",   "br",     "br_if",    "ret",       "tail_call",  "resume"}};
+inline constexpr reloco::array<reloco::string_view, 24> opcode_names{
+    {"",      "",      "icmp",   "",         "add_carry", "sub_borrow", "select",    "zext",
+     "sext",  "trunc", "ptradd", "ptradd_s", "load",      "store",      "detour",    "call",
+     "guard", "src",   "br",     "br_if",    "switch",    "ret",        "tail_call", "resume"}};
 inline constexpr reloco::array<type, 8> all_types{
     {type::i1, type::i8, type::i16, type::i32, type::i64, type::f32, type::f64, type::ptr}};
 inline constexpr reloco::array<group, 8> all_groups{{group::base, group::long_, group::atomic, group::atomic_long,
@@ -63,7 +63,8 @@ template <std::size_t N>
 
 /** @brief The operation is written with the type: `add.i32`. */
 [[nodiscard]] constexpr bool has_type_suffix(opcode op) noexcept {
-  return op <= opcode::trunc || op == opcode::load || op == opcode::store || op == opcode::detour;
+  return op <= opcode::trunc || op == opcode::load || op == opcode::store || op == opcode::detour ||
+         op == opcode::switch_;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -343,6 +344,20 @@ private:
       target(words.subspan(next, words.size() - next));
       return;
     }
+    case opcode::switch_: {
+      operand(words[0]);
+      reloco::string_view before = ", [";
+      for (std::size_t at = next_case(words, 1); at < words.size(); at = next_case(words, at)) {
+        out_.write(before);
+        print_number(out_, case_number(words, at));
+        out_.write(": ");
+        target(words.subspan(at, words.size() - at));
+        before = ", ";
+      }
+      out_.write(before == ", [" ? ", [], " : "], ");
+      target(words.subspan(1, words.size() - 1U));
+      return;
+    }
     default:
       operands(words);
       return;
@@ -366,7 +381,7 @@ inline constexpr reloco::array<reloco::string_view, 4> operators{{"->", "=", "+"
 [[nodiscard]] constexpr microfmt::lexer_rules text_rules() noexcept {
   microfmt::lexer_rules rules;
   rules.operators = operators;
-  rules.punctuation = "(){},:";
+  rules.punctuation = "(){}[],:";
   rules.line_comment = ";";
   rules.identifier_start_extra = "%^@";
   rules.identifier_continue_extra = ".$";
@@ -724,7 +739,7 @@ public:
   body_reader(text_reader &in RELOCO_LIFETIMEBOUND, builder &build RELOCO_LIFETIMEBOUND,
               const name_table &symbols RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept
       : in_(in), build_(build), symbols_(symbols), values_(alloc), blocks_(alloc), block_sites_(alloc), sites_(alloc),
-        results_(alloc), list_(alloc), first_list_(alloc) {}
+        results_(alloc), list_(alloc), first_list_(alloc), cases_(alloc) {}
 
   /** @brief Reads from after the head of the function, whose parameters `in` has read last, to after its `}`. */
   void read() noexcept {
@@ -987,6 +1002,13 @@ private:
 
   // --- Instructions ---
 
+  struct switch_case {
+    std::uint64_t number = 0;
+    block to{};
+    std::size_t first = 0; ///< Of its arguments in `first_list_`.
+    std::size_t count = 0;
+  };
+
   /** @brief `name`, `name.type` or `name.word.type`. */
   struct operation {
     reloco::string_view name{};
@@ -1125,6 +1147,10 @@ private:
   [[nodiscard]] bool other_typed(reloco::string_view name, type t) noexcept {
     if (name == "load" || name == "store") {
       access(name == "load" ? access_kind::load : access_kind::store, t);
+      return true;
+    }
+    if (name == "switch") {
+      many_ways(t);
       return true;
     }
     if (name != "select" && name != "detour") {
@@ -1269,6 +1295,37 @@ private:
     return false;
   }
 
+  /** @brief The cases come before what is written first in memory, so they are kept. */
+  void many_ways(type t) noexcept {
+    const value v = operand(t);
+    in_.comma();
+    in_.expect_mark("[", "expected '['");
+    cases_.clear();
+    first_list_.clear();
+    while (in_.ok() && !in_.skip_mark("]")) {
+      if (!cases_.empty()) {
+        in_.comma();
+      }
+      switch_case one;
+      one.number = in_.number(is_integer(t) ? integer_bits(t) : 64U);
+      in_.expect_mark(":", "expected ':'");
+      one.to = target();
+      one.first = first_list_.size();
+      one.count = list_.size();
+      const auto passed = first_list_.try_append(span_of(list_));
+      in_.check(passed);
+      const auto added = cases_.try_push_back(one);
+      in_.check(added);
+    }
+    in_.comma();
+    const block otherwise = target();
+    build_.begin_switch(v, otherwise, span_of(list_));
+    for (const switch_case &each : cases_) {
+      build_.add_case(each.number, each.to, span_of(first_list_).subspan(each.first, each.count));
+    }
+    build_.end_switch();
+  }
+
   void returned(signature shape) noexcept { values(shape.first + shape.parameter_count, shape.result_count); }
 
   [[nodiscard]] static reloco::span<const value> span_of(const reloco::vector<value> &v RELOCO_LIFETIMEBOUND) noexcept {
@@ -1284,7 +1341,8 @@ private:
   reloco::vector<text_site> sites_; ///< Of each instruction.
   reloco::vector<microfmt::token> results_;
   reloco::vector<value> list_;       ///< The arguments read last.
-  reloco::vector<value> first_list_; ///< Those before, for `br_if`.
+  reloco::vector<value> first_list_; ///< Those before, for `br_if` and `switch`.
+  reloco::vector<switch_case> cases_;
 };
 
 /** @brief Second pass over the whole text. */

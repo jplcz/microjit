@@ -115,6 +115,7 @@ public:
 
 private:
   friend generator_base;
+  friend switch_writer<function_generator, label>;
 
   [[nodiscard]] selection_rules rules() const noexcept {
     selection_rules rules;
@@ -1173,6 +1174,45 @@ private:
     const reg n = in_some_register(number(which), work_2);
     e_.branch(cond::not_equal, work, n, l);
   }
+
+  // --- Many ways: see `switching.hpp` ---
+
+  [[nodiscard]] reg switched(const ir::instruction &in) noexcept { return in_some_register(operand(in, 0), work); }
+  void jump_if_equal(reg r, type t, std::uint64_t n, label l) noexcept {
+    const reg by = case_register(t, n);
+    e_.branch(cond::equal, r, by, l);
+  }
+  void jump_if_below(reg r, type t, std::uint64_t n, label l) noexcept {
+    const reg by = case_register(t, n);
+    e_.branch(cond::below, r, by, l);
+  }
+  /** @brief Also for an `i32`: all are held with a sign, which leaves them in the same order. */
+  [[nodiscard]] reg case_register(type t, std::uint64_t n) noexcept {
+    return n == 0U ? reg::zero : in_some_register(number(machine::held(t, n)), work_2);
+  }
+  void jump_into(reg r, type t, const jump_table &table, label otherwise) noexcept {
+    reg index = r;
+    if (table.first != 0U) {
+      const std::uint64_t less = machine::held(t, 0U - table.first);
+      if (is_small(static_cast<std::int64_t>(less))) {
+        e_.alu(sized(t, op_imm::add, op_imm::addw), work_3, r, static_cast<std::int64_t>(less));
+      } else {
+        const reg by = case_register(t, table.first);
+        e_.alu(sized(t, op::sub, op::subw), work_3, r, by);
+      }
+      index = work_3;
+    }
+    if (!table.complete) {
+      e_.load_immediate(work_2, table.entries);
+      e_.branch(cond::above_equal, index, work_2, otherwise);
+    }
+    // Four instructions, the last of which jumps to an entry after them.
+    e_.shift(shift_op::sll, work_3, index, 2);
+    e_.address_here(work_2);
+    e_.alu(op::add, work_2, work_2, work_3);
+    e_.jump(work_2, 12);
+  }
+  void table_entry(label l) noexcept { e_.jump(l); }
   void between_instructions() noexcept {}
   void after_jump() noexcept {}
 
@@ -1326,6 +1366,8 @@ private:
       return go_to(in, 0);
     case opcode::br_if:
       return branch(in);
+    case opcode::switch_:
+      return many_ways(in);
     case opcode::ret:
       return ret(in);
     case opcode::tail_call:

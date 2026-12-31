@@ -159,6 +159,29 @@ TEST_F(IrOptimizer, MemoryThatMayHaveChanged) {
               "call @any() ret 0");
 }
 
+TEST_F(IrOptimizer, Switches) {
+  // Of a constant; one of all bits is not taken for something else.
+  expect_body("switch.i32 -1, [3: ^x, -1: ^y], ^z ^x: ret 1 ^y: ret %a ^z: ret 3", "ret %a");
+  expect_body("switch.i32 4, [3: ^x, -1: ^y], ^z ^x: ret 1 ^y: ret %a ^z: ret 3", "ret 3");
+  // That always goes the same way.
+  expect_body("switch.i32 %a, [3: ^x(1), 4: ^x(1)], ^x(1) ^x(%v: i32): ret %v", "ret 1");
+  // Through empty blocks, and without arguments that nothing uses.
+  expect_body(R"(
+  switch.i32 %a, [3: ^x, -2: ^y(%b, 2), -1: ^y(%a, 1)], ^z
+^x:
+  br ^y(%b, 3)
+^y(%v: i32, %w: i32):
+  ret %v
+^z:
+  ret 3)",
+              R"(
+  switch.i32 %a, [3: ^y(%b), -2: ^y(%b), -1: ^y(%a)], ^z
+^y(%v: i32):
+  ret %v
+^z:
+  ret 3)");
+}
+
 TEST_F(IrOptimizer, KnownConditions) {
   expect_body(R"(
   guard %c, ^out

@@ -414,13 +414,13 @@ MICROJIT_API void encoder::align(std::size_t size) noexcept {
   }
 }
 
-MICROJIT_API void encoder::branch(fixup::kind what, unsigned condition, label l) noexcept {
+MICROJIT_API void encoder::branch(fixup::kind what, unsigned condition, label l, bool always_long) noexcept {
   if (failed_) {
     return;
   }
   RELOCO_ASSERT(conditional_ == 0U, "thumb: a jump in an if_then");
   const std::uint32_t target = labels_[l.index];
-  if (target != unbound) {
+  if (target != unbound && !always_long) {
     // Distances count from the instruction after the next.
     const std::uint32_t back = static_cast<std::uint32_t>(code_.size()) + 4U - target;
     if (what == fixup::kind::jump && back <= 2048U) {
@@ -438,6 +438,12 @@ MICROJIT_API void encoder::branch(fixup::kind what, unsigned condition, label l)
   put32(0xF000U | (what == fixup::kind::conditional ? condition << 6U : 0U), what == fixup::kind::conditional ? 0x8000U
                                                                              : what == fixup::kind::jump ? 0x9000U
                                                                                                          : 0xD000U);
+}
+
+MICROJIT_API void encoder::address_after(reg to, std::uint32_t bytes) noexcept {
+  // It counts from the multiple of 4 before the instruction after the next.
+  const std::uint32_t n = bytes - 4U + static_cast<std::uint32_t>(code_.size() % 4U);
+  put32(0xF20F, (n >> 8U) << 12U | number(to) << 8U | (n & 0xFFU));
 }
 
 MICROJIT_API void encoder::load_word(reg to, label from) noexcept {

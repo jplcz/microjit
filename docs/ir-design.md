@@ -10,7 +10,7 @@ SPDX-License-Identifier: BSD-2-Clause
 (`eval.hpp`), the module with its builder and verifier (`module.hpp`, `builder.hpp`, `verifier.hpp`), the text format
 (`text.hpp`), the reference interpreter (`interpreter.hpp`) and an optimizer (`optimizer.hpp`). `microjit/codegen/` has
 the code generators for x86-64, AArch64, RISC-V (64 and 32 bits) and Cortex-M. Still missing in these are floating
-point, atomics, `switch`, `call_indirect`, `ptrtoint` and `inttoptr`, `stack_slot`, link slots and builder variables.
+point, atomics, `call_indirect`, `ptrtoint` and `inttoptr`, `stack_slot`, link slots and builder variables.
 The rest is a proposal.
 [Section 14](#14-decisions) lists what is decided and what is still open.
 
@@ -245,6 +245,10 @@ shows that the case cannot occur.
 | `tail_call_indirect sig, %p(args)` | The same, to an address |
 | `resume values` | Only in a slow block: go back to where it was entered, with these results |
 | `trap` | Control must not get here; stops the way the target's trap instruction does |
+
+The cases of a `switch` ascend, as unsigned numbers, so that checking and compiling need not sort them. In the text a
+number may be negative; it then counts as the unsigned one with the same bits, and those come last. The type may be any
+integer. A value that no case names goes to the default.
 
 ### Guards and exit blocks
 
@@ -770,6 +774,11 @@ For targets with 32-bit registers, `ir/lower_long.hpp` first replaces each `i64`
 `sub_borrow` between the halves. Division becomes a call of a function in the IR that is added to the module, so there
 is nothing to link. Everything after that only sees values that fit a register. On Cortex-M the carry between the halves
 stays in the CPU's flags, so a sum of `i64` is two instructions, and a comparison with a branch three or five.
+
+A `switch` (`codegen/switching.hpp`) is compiled by halves: it compares with the number in the middle until at most three
+cases are left, or until the rest is close enough together for a table of up to 256 entries. An entry is a jump
+instruction rather than an address, so there is nothing to relocate and no data to load. If the table covers all numbers
+of the type, as with 256 opcodes of an `i8`, nothing is compared at all.
 
 The generators for load/store architectures share a base class (`codegen/generator.hpp`), which knows where values are
 and does everything about control: moves that happen at once, branches, exits, and slow blocks. A target adds its

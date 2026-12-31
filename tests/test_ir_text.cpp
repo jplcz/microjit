@@ -113,6 +113,10 @@ func @work(%p: ptr, %n: i32) -> i32 {
 ^last:
   tail_call @work(%p, %m2)
 ^dead_end:
+  switch.i32 %n, [0: ^only, 7: ^loop(%h), 0x100000: ^only, -1: ^loop(5)], ^only
+^only:
+  switch.i64 %w, [], ^end
+^end:
   trap
 slow ^slow(%s: i32) -> i32:
   resume %s
@@ -203,6 +207,12 @@ TEST_F(IrText, SaysWhereAMistakeIs) {
   EXPECT_EQ(refused("  src 1"), "4:1: the block has no terminator");
   EXPECT_EQ(refused("  br ^b\n^a:\n  %x = neg.i32 %n\n  ret %x\n^b:\n  ret %x"),
             "10:3: a value is used where it may not have been defined");
+  EXPECT_EQ(refused("  switch.i8 1, [256: ^b], ^b\n^b:\n ret 1"), "5:17: the number does not fit");
+  EXPECT_EQ(refused("  switch.i8 1, [1 ^b], ^b\n^b:\n ret 1"), "5:19: expected ':'");
+  EXPECT_EQ(refused("  switch.i8 1, [1: ^b 2: ^b], ^b\n^b:\n ret 1"), "5:23: expected ','");
+  EXPECT_EQ(refused("  switch.i8 1, ^b\n^b:\n ret 1"), "5:16: expected '['");
+  EXPECT_EQ(refused("  switch.i8 1, [2: ^b, 1: ^b], ^b\n^b:\n ret 1"),
+            "5:3: the cases of a switch must ascend, as unsigned numbers");
   EXPECT_EQ(refused("  ret 1").substr(0, 8), "accepted");
 }
 

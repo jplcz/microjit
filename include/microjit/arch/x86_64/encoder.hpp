@@ -103,6 +103,8 @@ public:
   /** @brief Stores the low bits of @p n; for 64 bits, its sign extension. */
   MICROJIT_API void store_immediate(width w, memory to, std::int32_t n) noexcept;
   void load_address(width w, reg to, memory from) noexcept { rm(w, 0x8D, to, from); }
+  /** @brief The address after this instruction plus @p offset. */
+  MICROJIT_API void load_address_after(reg to, std::int32_t offset) noexcept;
   void exchange(width w, reg a, reg b) noexcept { rr(w, sized(w, 0x86), a, b); }
   /** @brief The lowest @p from bits of @p source, extended to 64 bits with zeros. */
   MICROJIT_API void zero_extend(width from, reg to, reg source) noexcept;

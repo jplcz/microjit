@@ -22,6 +22,7 @@
 #include <microjit/codegen/allocation.hpp>
 #include <microjit/codegen/machine_code.hpp>
 #include <microjit/codegen/selection.hpp>
+#include <microjit/codegen/switching.hpp>
 #include <microjit/ir/module.hpp>
 #include <microjit/ir/verifier.hpp>
 
@@ -328,17 +329,8 @@ protected:
   }
   /** @brief Jumps to a target if @p c holds, through a stub if that needs moves. */
   void go_to_if(truth c, const ir::instruction &in, std::uint32_t at) noexcept {
-    if (!needs_moves(in, at)) {
-      self().jump_if(c, blocks_[word(in, at)]);
-      return;
-    }
-    stub s;
-    s.from = e_.new_label();
-    s.instruction = at_;
-    s.target = at;
-    const auto added = stubs_.try_push_back(s);
-    check(added);
-    self().jump_if(c, s.from);
+    const label to = label_of(in, at);
+    self().jump_if(c, to);
   }
   void branch(const ir::instruction &in) noexcept {
     const truth c = self().condition(word(in, 0));
@@ -347,6 +339,25 @@ protected:
     const bool invert = word(in, 1) == next_block_ || (needs_moves(in, 1) && !needs_moves(in, otherwise));
     go_to_if(invert ? Machine::negate(c) : c, in, invert ? otherwise : 1U);
     go_to(in, invert ? 1U : otherwise);
+  }
+  /** @brief Where to jump for the target at the operand @p at: the block, or a stub if that needs moves. */
+  [[nodiscard]] label label_of(const ir::instruction &in, std::uint32_t at) noexcept {
+    if (!needs_moves(in, at)) {
+      return blocks_[word(in, at)];
+    }
+    stub s;
+    s.from = e_.new_label();
+    s.instruction = at_;
+    s.target = at;
+    const auto added = stubs_.try_push_back(s);
+    check(added);
+    return s.from;
+  }
+  void many_ways(const ir::instruction &in) noexcept {
+    const ir::function &f = f_;
+    const reloco::allocator_ref alloc = blocks_.get_allocator();
+    const auto written = try_write_switch<label>(self(), f, in, alloc);
+    check(written);
   }
   void guard(const ir::instruction &in) noexcept {
     const truth c = self().condition(word(in, 0));

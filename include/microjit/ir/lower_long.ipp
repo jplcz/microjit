@@ -351,7 +351,7 @@ public:
                 module &to RELOCO_LIFETIMEBOUND, long_helpers helpers, reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND,
                 bool big_endian) noexcept
       : from_(from), f_(f), b_(to, f.self()), helpers_(helpers), alloc_(alloc), values_(alloc), blocks_(alloc),
-        list_(alloc), other_list_(alloc), big_endian_(big_endian) {}
+        list_(alloc), other_list_(alloc), new_blocks_(alloc), big_endian_(big_endian) {}
 
   [[nodiscard]] reloco::expected<void, problem> try_write() noexcept {
     dominators tree(alloc_);
@@ -559,6 +559,8 @@ private:
       return b_.br(blocks_[all[0]], reloco::span<const value>(list_));
     case opcode::br_if:
       return branch(all);
+    case opcode::switch_:
+      return in.of == type::i64 ? switch_long(all) : switch_short(all);
     case opcode::ret:
       collect(all);
       return b_.ret(reloco::span<const value>(list_));
@@ -830,6 +832,61 @@ private:
              reloco::span<const value>(other_list_));
   }
 
+  void switch_short(words all) noexcept {
+    const value v = low(all[0]);
+    collect(arguments(all, 1));
+    b_.begin_switch(v, blocks_[all[1]], reloco::span<const value>(list_));
+    for (std::size_t at = next_case(all, 1); at < all.size(); at = next_case(all, at)) {
+      collect(arguments(all, at));
+      b_.add_case(case_number(all, at), blocks_[all[at]], reloco::span<const value>(list_));
+    }
+    b_.end_switch();
+  }
+
+  /** @brief By the upper half, and then in a block for each of these by the lower. */
+  void switch_long(words all) noexcept {
+    const halves v = get(all[0]);
+    const auto upper = [&](std::size_t at) noexcept { return case_number(all, at) >> 32U; };
+    const std::size_t first = next_case(all, 1);
+    collect(arguments(all, 1));
+    std::swap(list_, other_list_);
+    new_blocks_.clear();
+    std::uint64_t before = 0;
+    for (std::size_t at = first; at < all.size(); at = next_case(all, at)) {
+      if (at == first || upper(at) != before) {
+        const block b = b_.add_block();
+        const auto added = new_blocks_.try_push_back(b);
+        check(added);
+        before = upper(at);
+      }
+    }
+    b_.begin_switch(v.high, blocks_[all[1]], reloco::span<const value>(other_list_));
+    std::size_t made = 0;
+    for (std::size_t at = first; at < all.size() && !failed_; at = next_case(all, at)) {
+      if (at == first || upper(at) != before) {
+        b_.add_case(upper(at), new_blocks_[made++]);
+        before = upper(at);
+      }
+    }
+    b_.end_switch();
+    made = 0;
+    for (std::size_t at = first; at < all.size() && !failed_; at = next_case(all, at)) {
+      if (at == first || upper(at) != before) {
+        if (at != first) {
+          b_.end_switch();
+        }
+        b_.switch_to(new_blocks_[made++]);
+        b_.begin_switch(v.low, blocks_[all[1]], reloco::span<const value>(other_list_));
+        before = upper(at);
+      }
+      collect(arguments(all, at));
+      b_.add_case(case_number(all, at) & 0xFFFFFFFFU, blocks_[all[at]], reloco::span<const value>(list_));
+    }
+    if (first < all.size()) {
+      b_.end_switch();
+    }
+  }
+
   const module &from_;
   const function &f_;
   long_builder b_;
@@ -839,8 +896,9 @@ private:
   reloco::vector<block> blocks_;  ///< By block of `f_`: where it starts.
   reloco::vector<value> list_;
   reloco::vector<value> other_list_;
-  block resume_to_{};           ///< Where the slow block that is being copied comes back to.
-  std::uint32_t source_ = none; ///< The position in effect.
+  reloco::vector<block> new_blocks_; ///< For the lower halves of a `switch_`.
+  block resume_to_{};                ///< Where the slow block that is being copied comes back to.
+  std::uint32_t source_ = none;      ///< The position in effect.
   bool big_endian_ = false;
   bool failed_ = false;
 };

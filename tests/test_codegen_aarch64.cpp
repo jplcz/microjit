@@ -83,6 +83,9 @@ TEST_F(CodegenAarch64, ManyArguments) { microjit_test::check_many_arguments<aarc
 TEST_F(CodegenAarch64, LargeFrames) { microjit_test::check_large_frames<aarch64>(); }
 TEST_F(CodegenAarch64, Offsets) { microjit_test::check_offsets<aarch64>(); }
 TEST_F(CodegenAarch64, CallsKeepTheStackAlignedAndCutResults) { microjit_test::check_calls<aarch64>(); }
+TEST_F(CodegenAarch64, Switches) { microjit_test::check_switches<aarch64>(); }
+TEST_F(CodegenAarch64, Dispatch) { microjit_test::check_dispatch<aarch64>(); }
+TEST_F(CodegenAarch64, DispatchInMemory) { microjit_test::check_dispatch_in_memory<aarch64>(); }
 TEST_F(CodegenAarch64, LongFunction) { microjit_test::check_long_function<aarch64>(); }
 TEST_F(CodegenAarch64, RandomPrograms) {
   microjit_test::check_random_programs<aarch64>(200, [](std::uint32_t) { return aarch64::options{}; });

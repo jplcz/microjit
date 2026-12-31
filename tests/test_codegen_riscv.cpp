@@ -85,6 +85,9 @@ TEST_F(CodegenRiscv, ManyArguments) { microjit_test::check_many_arguments<riscv6
 TEST_F(CodegenRiscv, LargeFrames) { microjit_test::check_large_frames<riscv64>(); }
 TEST_F(CodegenRiscv, Offsets) { microjit_test::check_offsets<riscv64>(); }
 TEST_F(CodegenRiscv, CallsKeepTheStackAlignedAndCutResults) { microjit_test::check_calls<riscv64>(); }
+TEST_F(CodegenRiscv, Switches) { microjit_test::check_switches<riscv64>(); }
+TEST_F(CodegenRiscv, Dispatch) { microjit_test::check_dispatch<riscv64>(); }
+TEST_F(CodegenRiscv, DispatchInMemory) { microjit_test::check_dispatch_in_memory<riscv64>(); }
 TEST_F(CodegenRiscv, LongFunction) { microjit_test::check_long_function<riscv64>(); }
 TEST_F(CodegenRiscv, RandomPrograms) {
   const riscv64::options all = everything();

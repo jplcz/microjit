@@ -5,6 +5,8 @@
 #include "program_runner.hpp"
 #include "random_program.hpp"
 
+#include "codegen_checks.hpp"
+
 #include <microjit/codegen/placement.hpp>
 #include <microjit/codegen/thumb.hpp>
 #include <microjit/ir/optimizer.hpp>
@@ -55,6 +57,13 @@ std::vector<unsigned> halfwords(reloco::string_view text) {
   }
   return all;
 }
+
+struct thumb {
+  using options = thumb_options;
+  static reloco::expected<machine_code, ir::problem> compile(const ir::module &m, const options &o) {
+    return try_compile_thumb(m, reloco::default_allocator(), o);
+  }
+};
 
 class CodegenThumb : public ::testing::Test {};
 
@@ -352,6 +361,10 @@ TEST_F(CodegenThumb, CallsKeepTheStackAlignedAndCutResults) {
     EXPECT_EQ(c.function<std::uint32_t(std::uint32_t)>("f")(0), 0U) << kept;
   }
 }
+
+TEST_F(CodegenThumb, Switches) { microjit_test::check_switches<thumb>(); }
+TEST_F(CodegenThumb, Dispatch) { microjit_test::check_dispatch<thumb>(); }
+TEST_F(CodegenThumb, DispatchInMemory) { microjit_test::check_dispatch_in_memory<thumb>(); }
 
 // So many calls that the addresses of the externals cannot all be after the function.
 TEST_F(CodegenThumb, LongFunction) {

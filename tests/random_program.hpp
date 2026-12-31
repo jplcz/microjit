@@ -14,9 +14,11 @@
  * `program_runner.hpp` has these.
  */
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <random>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -383,6 +385,8 @@ private:
         loop(function, depth);
       } else if (kind == 2U) {
         guard();
+      } else if (kind == 3U && depth < 3U) {
+        many_ways(function, depth);
       } else {
         operation(function, true);
       }
@@ -399,6 +403,58 @@ private:
     for (const std::string &each : skips ? std::vector<std::string>{then} : std::vector<std::string>{then, otherwise}) {
       text_ += each + ":\n";
       const std::uint32_t count = below(6);
+      statements(function, depth + 1U, count);
+      line("br " + after + "($i64, $i8)");
+      values_ = before;
+    }
+    parameters(after, {"i64", "i8"});
+  }
+
+  /// Cases that are close together, far apart, or both; some lead to the same block, and some to what follows.
+  void many_ways(unsigned function, unsigned depth) {
+    const std::string type = integer_type();
+    const unsigned bits = type == "i1" ? 1U : type == "i8" ? 8U : type == "i16" ? 16U : type == "i32" ? 32U : 64U;
+    const std::uint64_t mask = ~std::uint64_t{0} >> (64U - bits);
+    std::set<std::uint64_t> numbers;
+    for (std::uint32_t groups = 1U + below(3); groups > 0U; --groups) {
+      std::uint64_t number = one_in(2) ? 0U : std::stoull(constant(type));
+      for (std::uint32_t count = below(12); count > 0U; --count) {
+        numbers.insert(number & mask);
+        number += 1U + (one_in(4) ? below(9) : 0U);
+      }
+    }
+    std::string value = "$" + type;
+    const std::vector<std::uint64_t> sorted(numbers.begin(), numbers.end());
+    if (!sorted.empty() && !one_in(4)) {
+      // One of these and what is near it, or it would nearly always be another number.
+      const std::string small = fresh();
+      const std::string moved = fresh();
+      const std::string distance = std::to_string(std::min<std::uint64_t>(mask, 15));
+      line(small + " = and." + type + " $" + type + ", " + distance);
+      line(moved + " = add." + type + " " + small + ", " + std::to_string(sorted.at(0)));
+      value = moved;
+    }
+    const std::string after = label("after");
+    std::vector<std::string> arms;
+    for (std::uint32_t count = 1U + below(3); count > 0U; --count) {
+      arms.push_back(label("arm"));
+    }
+    std::set<std::string> used{arms.at(0)}; // from the others, nothing defined before could be used
+    std::string cases;
+    for (const std::uint64_t number : numbers) {
+      const std::string arm = any(arms);
+      const bool skips = one_in(3);
+      const std::string to = skips ? after + "($i64, $i8)" : arm + "($i64)";
+      if (!skips) {
+        used.insert(arm);
+      }
+      cases += (cases.empty() ? "" : ", ") + std::to_string(number) + ": " + to;
+    }
+    line("switch." + type + " " + value + ", [" + cases + "], " + arms.at(0) + "($i64)");
+    const pool before = values_;
+    for (const std::string &arm : used) {
+      parameters(arm, {"i64"});
+      const std::uint32_t count = below(5);
       statements(function, depth + 1U, count);
       line("br " + after + "($i64, $i8)");
       values_ = before;

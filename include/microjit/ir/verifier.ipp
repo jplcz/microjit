@@ -91,6 +91,7 @@ public:
   }
 
   [[nodiscard]] bool ok() const noexcept { return message_ == nullptr; }
+  [[nodiscard]] bool at_end() const noexcept { return at_ >= words_.size(); }
   [[nodiscard]] const char *RELOCO_STATIC_STR finish() noexcept {
     require(at_ == words_.size(), "too many operands");
     return message_;
@@ -190,6 +191,23 @@ inline void check_call(operand_checker &check, const module &m, const function &
   check.require(same, "a tail call needs a function with the same results");
 }
 
+inline void check_switch(operand_checker &check, type t) noexcept {
+  check.integers_only(t);
+  check.value_of(t);
+  check.branch();
+  const std::uint64_t most = is_integer(t) ? reloco::low_bits<std::uint64_t>(integer_bits(t)) : 0U;
+  std::uint64_t before = 0;
+  for (bool first = true; check.ok() && !check.at_end(); first = false) {
+    const std::uint64_t low = check.word();
+    const std::uint64_t high = check.word();
+    const std::uint64_t number = low | high << 32U;
+    check.require(number <= most, "a case does not fit the type of the switch");
+    check.require(first || number > before, "the cases of a switch must ascend, as unsigned numbers");
+    check.branch();
+    before = number;
+  }
+}
+
 /** @brief The rules about which block may contain @p in. */
 inline void check_place(operand_checker &check, const module &m, const function &f, const instruction &in) noexcept {
   if (in.parent >= f.blocks().size()) {
@@ -202,7 +220,8 @@ inline void check_place(operand_checker &check, const module &m, const function 
     check.values_of(m.results(f.blocks()[in.parent].shape));
   }
   if (kind != block_kind::normal) {
-    check.require(in.op != opcode::br && in.op != opcode::br_if, "an exit or slow block does not branch");
+    check.require(in.op != opcode::br && in.op != opcode::br_if && in.op != opcode::switch_,
+                  "an exit or slow block does not branch");
     check.require(in.op != opcode::detour && !in.flags.contains(attribute::has_slow),
                   "an exit or slow block cannot enter a slow block");
     check.require(kind != block_kind::exit || in.op != opcode::guard, "an exit block has no guards");
@@ -316,6 +335,10 @@ MICROJIT_API const char *RELOCO_STATIC_STR check_instruction(const module &m, co
     check.value_of(type::i1);
     check.branch();
     check.branch();
+    check.results(in.result_count == 0U);
+    break;
+  case opcode::switch_:
+    detail::check_switch(check, t);
     check.results(in.result_count == 0U);
     break;
   case opcode::ret:

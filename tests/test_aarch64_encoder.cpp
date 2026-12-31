@@ -101,6 +101,8 @@ TEST_F(Aarch64Encoder, Instructions) {
   check([](encoder &e) { e.pop_pair(reg::fp, reg::lr, 32); }, "fd7bc2a8", "ldp x29, x30, [sp], #32");
   check([](encoder &e) { e.call(reg::x16); }, "00023fd6", "blr x16");
   check([](encoder &e) { e.jump(reg::x16); }, "00021fd6", "br x16");
+  check([](encoder &e) { e.address_after(reg::x17, 12); }, "71000010", "adr x17, #12");
+  check([](encoder &e) { e.address_after(reg::x3, 1048572); }, "e3ff7f10", "adr x3, #1048572");
   check([](encoder &e) { e.ret(); }, "c0035fd6", "ret");
   check([](encoder &e) { e.trap(); }, "000020d4", "brk #0");
 }

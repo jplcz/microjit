@@ -132,6 +132,14 @@ MICROJIT_API void encoder::move_address(reg to, std::uint64_t n) noexcept {
   put32(static_cast<std::uint32_t>(n >> 32U));
 }
 
+MICROJIT_API void encoder::load_address_after(reg to, std::int32_t offset) noexcept {
+  const unsigned r = static_cast<unsigned>(to);
+  put(0x48U | (r >> 3U) << 2U);
+  put(0x8D);
+  put((r & 7U) << 3U | 5U);
+  put32(static_cast<std::uint32_t>(offset));
+}
+
 MICROJIT_API void encoder::align(std::size_t size) noexcept {
   while (!failed_ && code_.size() % size != 0U) {
     put(0xCC);

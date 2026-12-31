@@ -112,6 +112,7 @@ public:
 
 private:
   friend generator_base;
+  friend switch_writer<function_generator, label>;
 
   [[nodiscard]] static constexpr selection_rules rules() noexcept { return what_instructions_do(); }
 
@@ -949,6 +950,38 @@ private:
     sum(sum_op::subs, width::w32, reg::zr, work, number(which), work_2);
     e_.jump_if(cond::not_equal, l);
   }
+
+  // --- Many ways: see `switching.hpp` ---
+
+  [[nodiscard]] reg switched(const ir::instruction &in) noexcept { return in_some_register(operand(in, 0), work); }
+  void jump_if_equal(reg r, type t, std::uint64_t n, label l) noexcept {
+    if (n == 0U) {
+      e_.jump_if_zero(width_of(t), r, l);
+      return;
+    }
+    sum(sum_op::subs, width_of(t), reg::zr, r, number(n), work_2);
+    e_.jump_if(cond::equal, l);
+  }
+  void jump_if_below(reg r, type t, std::uint64_t n, label l) noexcept {
+    sum(sum_op::subs, width_of(t), reg::zr, r, number(n), work_2);
+    e_.jump_if(cond::below, l);
+  }
+  void jump_into(reg r, type t, const jump_table &table, label otherwise) noexcept {
+    const width w = width_of(t);
+    reg index = r;
+    if (table.first != 0U) {
+      sum(sum_op::sub, w, work_3, r, number(table.first), work_2);
+      index = work_3;
+    }
+    if (!table.complete) {
+      e_.compare(w, index, std::uint64_t{table.entries} - 1U);
+      e_.jump_if(cond::above, otherwise);
+    }
+    e_.address_after(work_2, 12);
+    e_.sum(sum_op::add, width::w64, work_2, work_2, index, part::u32, 2);
+    e_.jump(work_2);
+  }
+  void table_entry(label l) noexcept { e_.jump(l); }
   void between_instructions() noexcept {}
   void after_jump() noexcept {}
 
@@ -1074,6 +1107,8 @@ private:
       return go_to(in, 0);
     case opcode::br_if:
       return branch(in);
+    case opcode::switch_:
+      return many_ways(in);
     case opcode::ret:
       return ret(in);
     case opcode::tail_call:

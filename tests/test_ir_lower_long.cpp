@@ -204,6 +204,23 @@ TEST_F(IrLowerLong, UnaryOperations) {
   }
 }
 
+TEST_F(IrLowerLong, Switches) {
+  const numbers cases{0, 3, 0xFFFFFFFFU, 0x100000000U, 0x100000003U, 0x7FFFFFFF00000000U, ~std::uint64_t{0}};
+  std::string text = "profile kernel.1\nfunc @f(%v: i64, %w: i64) -> i64 { ^e: switch.i64 %v, [";
+  for (std::size_t i = 0; i < cases.size(); ++i) {
+    text += (i == 0U ? std::string() : std::string(", ")) + std::to_string(cases.at(i)) + ": ^end(" +
+            std::to_string(i) + ")";
+  }
+  const ir::module before = parsed(text + "], ^end(%w) ^end(%r: i64): ret %r }");
+  const ir::module m = lowered(before);
+  EXPECT_FALSE(has_long(m));
+  for (std::size_t i = 0; i < cases.size(); ++i) {
+    EXPECT_EQ(call(before, m, "f", {cases.at(i), 1U << 20U}), numbers{i});
+    EXPECT_EQ(call(before, m, "f", {cases.at(i) ^ 0x1000000000U, ~std::uint64_t{5}}), numbers{~std::uint64_t{5}});
+    EXPECT_EQ(call(before, m, "f", {cases.at(i) ^ 0x10U, 77}), numbers{77});
+  }
+}
+
 TEST_F(IrLowerLong, ShiftsByConstants) {
   const std::vector<std::pair<std::string, ir::int_op>> shifts{{"shl", ir::int_op::shl},
                                                                {"lshr", ir::int_op::lshr},

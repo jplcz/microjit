@@ -30,6 +30,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -537,6 +539,130 @@ template <class Target> void check_calls() {
     const compiled<Target> c(text);
     EXPECT_EQ(c.template function<std::uint32_t(std::uint32_t)>("f")(0), 0U) << kept;
   }
+}
+
+// Tables and comparisons, with the same block for all cases, for which moves are needed, and with one for each.
+template <class Target> void check_switches(const typename Target::options &options = {}) {
+  std::vector<std::vector<std::uint64_t>> sets{
+      {}, {0}, {5}, {0, 1}, {3, 4, 5}, {0, 1, 2, 3, 4, 5, 6}, {2, 3, 4, 5, 6, 7}, {10, 11, 12, 13, 15, 16, 20, 21, 90}};
+  std::vector<std::uint64_t> every;
+  std::vector<std::uint64_t> last;
+  std::vector<std::uint64_t> far;
+  for (std::uint64_t i = 0; i < 256U; ++i) {
+    every.push_back(i);
+    last.push_back(~std::uint64_t{0} - 255U + i);
+    far.push_back(i * i * i * 0x10001U);
+  }
+  sets.push_back(every);
+  sets.push_back(last);
+  sets.push_back(far);
+  std::vector<std::uint64_t> many;
+  for (std::uint64_t i = 0; i < 700U; ++i) {
+    many.push_back(0x7FFFFF00U + i * (1U + i / 600U));
+  }
+  sets.push_back(many);
+  for (const ir::type t : {ir::type::i1, ir::type::i8, ir::type::i16, ir::type::i32, ir::type::i64}) {
+    const std::string name = "i" + std::to_string(ir::integer_bits(t));
+    const std::uint64_t mask = ~std::uint64_t{0} >> (64U - ir::integer_bits(t));
+    for (const std::vector<std::uint64_t> &set : sets) {
+      std::set<std::uint64_t> ascending;
+      for (const std::uint64_t each : set) {
+        ascending.insert(each & mask);
+      }
+      std::string moves;
+      std::string jumps;
+      std::string blocks;
+      std::uint64_t index = 0;
+      for (const std::uint64_t each : ascending) {
+        const std::string i = std::to_string(index++);
+        const std::string before = moves.empty() ? std::string() : std::string(", ");
+        moves += before + std::to_string(each) + ": ^end(" + i + ")";
+        jumps += before + std::to_string(each) + ": ^at" + i;
+        blocks += "^at" + i + ": ret " + i + "\n";
+      }
+      const std::string head = "(%v: " + name + ") -> i64 { ^e: switch." + name + " %v, [";
+      const std::string same = t == ir::type::i64 ? std::string("add.i64 %v, 0") : std::string("zext.i64 %v");
+      const std::string text = "profile kernel.1\nfunc host @moves" + head + moves +
+                               "], ^end(9999) ^end(%r: i64): ret %r }\nfunc host @keeps" + head + moves +
+                               "], ^end(9999) ^end(%r: i64): %w = " + same +
+                               " %x = xor.i64 %r, %w ret %x }\nfunc host @jumps" + head + jumps + "], ^other\n" +
+                               blocks + "^other: ret 9999 }\n";
+      const compiled<Target> c(text, options);
+      std::set<std::uint64_t> values;
+      for (const std::uint64_t each : edges_of(t)) {
+        values.insert(each);
+      }
+      for (const std::uint64_t each : ascending) {
+        values.insert({each, (each + 1U) & mask, (each - 1U) & mask, (each + 256U) & mask, each ^ (mask >> 1U) ^ mask});
+      }
+      for (const std::uint64_t each : values) {
+        const auto found = ascending.find(each);
+        const auto expected =
+            found == ascending.end() ? 9999U : static_cast<std::uint64_t>(std::distance(ascending.begin(), found));
+        ASSERT_EQ(call(c, "moves", t, each, 0), expected) << name << " " << each << " of " << set.size();
+        ASSERT_EQ(call(c, "keeps", t, each, 0), expected ^ each) << name << " " << each << " of " << set.size();
+        ASSERT_EQ(call(c, "jumps", t, each, 0), expected) << name << " " << each << " of " << set.size();
+      }
+    }
+  }
+}
+
+// As an interpreter would have it: the targets are before the table.
+template <class Target> void check_dispatch() {
+  const compiled<Target> c(R"(profile kernel.1
+region @code readonly
+func host @run(%pc: ptr, %x: i64) -> i64 {
+^entry:
+  br ^next(%pc, %x)
+^next(%at: ptr, %a: i64):
+  %op = load.i8 @code, %at
+  %after = ptradd %at, i32 1
+  switch.i8 %op, [0: ^zero, 1: ^double, 2: ^more, 3: ^square, 4: ^skip, 5: ^stop], ^bad
+^zero: br ^next(%after, 0)
+^double: %d = add.i64 %a, %a br ^next(%after, %d)
+^more: %m = add.i64 %a, 1 br ^next(%after, %m)
+^square: %s = mul.i64 %a, %a br ^next(%after, %s)
+^skip: %over = ptradd %after, i32 1 br ^next(%over, %a)
+^stop: ret %a
+^bad: ret -1
+})");
+  std::vector<unsigned char> program{1, 2, 3, 4, 0, 2, 1, 5};
+  using run = std::uint64_t(void *, std::uint64_t);
+  EXPECT_EQ(c.template function<run>("run")(program.data(), 3), 100U);
+  program.at(1) = 6;
+  EXPECT_EQ(c.template function<run>("run")(program.data(), 3), ~std::uint64_t{0});
+}
+
+// Some entries of the table go straight back to a block before it.
+template <class Target> void check_dispatch_in_memory() {
+  const compiled<Target> c(R"(profile kernel.1
+region @m
+func host @run(%p: ptr) -> i32 {
+^entry:
+  br ^next
+^next:
+  %at = load.i32 @m, %p
+  %after = add.i32 %at, 1
+  store.i32 @m, %after, %p
+  %here = ptradd %p, %at
+  %op = load.i8 @m, %here + 8
+  switch.i8 %op, [0: ^next, 1: ^add, 2: ^next, 3: ^double, 4: ^next, 5: ^stop], ^next
+^add:
+  %a = load.i32 @m, %p + 4
+  %b = add.i32 %a, 1
+  store.i32 @m, %b, %p + 4
+  br ^next
+^double:
+  %d = load.i32 @m, %p + 4
+  %e = add.i32 %d, %d
+  store.i32 @m, %e, %p + 4
+  br ^next
+^stop:
+  %r = load.i32 @m, %p + 4
+  ret %r
+})");
+  std::vector<unsigned char> state{0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 3, 2, 1, 4, 99, 3, 0, 5};
+  EXPECT_EQ(c.template function<std::uint32_t(void *)>("run")(state.data()), 6U);
 }
 
 // The addresses of the externals are far from most calls.

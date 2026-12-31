@@ -27,4 +27,6 @@
   told that the CPU has them.
 - `codegen/selection.hpp`: finds the operations that the instruction using them can do as well, for any target. On
   x86-64, addresses with a shifted index, shifted sums, and comparisons, also with memory.
+- `switch`, in the builder, the text format and on every target: `codegen/switching.hpp` makes tables of jumps where the
+  numbers are close together, and otherwise compares by halves.
 - `codegen/placement.hpp`: puts generated code into executable memory, through an OS backend.

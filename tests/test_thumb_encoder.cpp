@@ -187,6 +187,25 @@ TEST_F(ThumbEncoder, JumpsInBothDirections) {
                     "00de");
 }
 
+// Addresses count from a multiple of 4, wherever the instruction is.
+TEST_F(ThumbEncoder, TableOfJumps) {
+  encoder e = fresh();
+  const label top = e.new_label();
+  e.bind(top);
+  e.address_after(reg::lr, 11);
+  e.trap();
+  e.address_after(reg::lr, 11);
+  e.address_after(reg::r3, 2049);
+  e.jump_long(top);
+  ASSERT_TRUE(e.try_finish().has_value());
+  EXPECT_EQ(hex(e), "0ff2070e" // adr.w lr, #7
+                    "00de"
+                    "0ff2090e" // adr.w lr, #9
+                    "0ff2ff73" // adr.w r3, #2047
+                    "fff7f7bf" // b.w, although a short one would reach
+  );
+}
+
 // The furthest that each form reaches, and one instruction more.
 TEST_F(ThumbEncoder, Reach) {
   for (const bool further : {false, true}) {

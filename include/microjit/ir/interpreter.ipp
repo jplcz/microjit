@@ -271,6 +271,18 @@ MICROJIT_API reloco::result<void> interpreter::try_step(const instruction &in) n
     const std::size_t second = std::size_t{word(in, 2)} + 3U;
     return get(word(in, 0)) != 0U ? try_go_to(in, 1) : try_go_to(in, second);
   }
+  case opcode::switch_: {
+    const std::uint64_t wanted = get(word(in, 0));
+    const reloco::span<const std::uint32_t> words = running().operands(in);
+    std::size_t to = 1;
+    for (std::size_t at = next_case(words, 1); at < words.size(); at = next_case(words, at)) {
+      if (case_number(words, at) == wanted) {
+        to = at;
+        break;
+      }
+    }
+    return try_go_to(in, to);
+  }
   case opcode::resume: {
     RELOCO_RETURN_IF_ERROR(try_collect(in, 0, in.operand_count));
     const instruction waiting = running().instructions()[top().detour];

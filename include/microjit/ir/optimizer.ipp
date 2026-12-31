@@ -86,8 +86,8 @@ public:
                      reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept
       : m_(m), alloc_(alloc), f_(alloc, self), last_edge_(alloc), edges_(alloc), order_(alloc), reached_(alloc),
         left_(alloc), effects_(alloc), stack_(alloc), replaced_(alloc), known_(alloc), table_(alloc), facts_(alloc),
-        saved_(alloc), saved_at_(alloc), loops_(alloc), words_(alloc), pending_(alloc), live_values_(alloc),
-        live_instructions_(alloc) {}
+        saved_(alloc), saved_at_(alloc), loops_(alloc), words_(alloc), dropped_(alloc), pending_(alloc),
+        live_values_(alloc), live_instructions_(alloc) {}
 
   [[nodiscard]] reloco::result<void> try_run(const optimizer_options &options) noexcept {
     const std::uint32_t body = m_.symbols_[f_.self().index].body;
@@ -721,6 +721,9 @@ private:
     case opcode::br_if:
       simplify_branch(i);
       return false;
+    case opcode::switch_:
+      simplify_switch(i);
+      return false;
     default:
       return false;
     }
@@ -1164,6 +1167,41 @@ private:
     changed_ = true;
   }
 
+  /** @brief Whether the targets that are the operands @p a and @p b of @p in are the same, with the same arguments. */
+  [[nodiscard]] bool same_target(const instruction &in, std::size_t a, std::size_t b) const noexcept {
+    const std::size_t count = 2U + std::size_t{word(in, a + 1U)};
+    for (std::size_t k = 0; k < count; ++k) {
+      if (word(in, a + k) != word(in, b + k)) {
+        return false; // the second of these is the number of arguments
+      }
+    }
+    return true;
+  }
+
+  /** @brief A switch of a constant, or that always goes the same way, is a `br`. */
+  void simplify_switch(std::uint32_t i) noexcept {
+    instruction in = f_.instructions_[i];
+    const reloco::span<const std::uint32_t> words = f_.operands(in);
+    const reloco::optional<std::uint64_t> known = bits_of(words[0]);
+    std::size_t to = 1;
+    bool same_way = true;
+    for (std::size_t at = next_case(words, 1); at < words.size(); at = next_case(words, at)) {
+      same_way = same_way && same_target(in, 1, at);
+      if (known && case_number(words, at) == known.value()) {
+        to = at;
+      }
+    }
+    if (!known && !same_way) {
+      return;
+    }
+    in.op = opcode::br;
+    in.of = type::i32;
+    in.operand_count = static_cast<std::uint16_t>(2U + words[to + 1U]);
+    in.first_operand += static_cast<std::uint32_t>(to);
+    f_.instructions_[i] = in;
+    changed_ = true;
+  }
+
   // Step 2, continued: what was computed, tested, loaded or stored before.
 
   [[nodiscard]] reloco::result<void> try_reuse(const dominators &tree, std::uint32_t i, std::uint32_t b) noexcept {
@@ -1384,13 +1422,22 @@ private:
   [[nodiscard]] reloco::result<void> try_shorten(std::uint32_t b) noexcept {
     const std::uint32_t i = f_.blocks_[b].last;
     instruction in = f_.instructions_[i];
-    if (in.op != opcode::br && in.op != opcode::br_if) {
+    if (in.op != opcode::br && in.op != opcode::br_if && in.op != opcode::switch_) {
       return {};
     }
     words_.clear();
     bool better = false;
     if (in.op == opcode::br) {
       better = RELOCO_TRY(try_follow(in, 0));
+    } else if (in.op == opcode::switch_) {
+      RELOCO_RETURN_IF_ERROR(words_.try_push_back(word(in, 0)));
+      better = RELOCO_TRY(try_follow(in, 1));
+      for (std::size_t at = next_case(f_.operands(in), 1); at < in.operand_count; at = next_case(f_.operands(in), at)) {
+        RELOCO_RETURN_IF_ERROR(words_.try_push_back(word(in, at - 2U)));
+        RELOCO_RETURN_IF_ERROR(words_.try_push_back(word(in, at - 1U)));
+        const bool one = RELOCO_TRY(try_follow(in, at));
+        better = better || one;
+      }
     } else {
       const std::uint32_t other = opposite(word(in, 0));
       const std::size_t second = 3U + std::size_t{word(in, 2)};
@@ -1722,7 +1769,8 @@ private:
       const std::uint32_t w = word(in, k);
       RELOCO_RETURN_IF_ERROR(words_.try_push_back(w));
     }
-    constexpr std::uint32_t unused = none; // no value has this number
+    dropped_.clear();
+    reloco::result<void> kept;
     std::size_t arguments = 0;
     std::size_t parameter = 0;
     std::size_t counted = 0; // where the number of arguments is
@@ -1731,7 +1779,9 @@ private:
         [&](std::size_t at) {
           const bool passed = at < arguments;
           if (passed && !live_values_[parameter]) {
-            words_[at] = unused;
+            if (kept) {
+              kept = dropped_.try_push_back(static_cast<std::uint32_t>(at));
+            }
             --words_[counted];
           } else {
             words_[at] = replaced_[words_[at]];
@@ -1745,9 +1795,13 @@ private:
           arguments = at + 2U + words_[counted];
           parameter = f_.blocks_[to].first_parameter;
         });
+    RELOCO_RETURN_IF_ERROR(kept);
     in.first_operand = static_cast<std::uint32_t>(made.operands_.size());
+    std::size_t skipped = 0; // the places in `dropped_` ascend
     for (std::size_t k = 0; k < words_.size(); ++k) {
-      if (words_[k] != unused || !is_value_place(in, k)) {
+      if (skipped < dropped_.size() && dropped_[skipped] == k) {
+        ++skipped;
+      } else {
         RELOCO_RETURN_IF_ERROR(made.operands_.try_push_back(words_[k]));
       }
     }
@@ -1757,11 +1811,6 @@ private:
     in.next = none;
     in.parent = static_cast<std::uint32_t>(last_edge_[in.parent]);
     return made.try_append(in);
-  }
-  /** @brief The word @p k of @p in is not a number that may have any value: an offset or a source position. */
-  [[nodiscard]] static bool is_value_place(const instruction &in, std::size_t k) noexcept {
-    const bool access = in.op == opcode::load || in.op == opcode::store;
-    return in.op != opcode::source && !(access && k == 1U);
   }
 
   module &m_;
@@ -1789,7 +1838,8 @@ private:
   reloco::vector<range> saved_at_;         ///< By block, its part of `saved_`.
   loop_tree loops_;
   reloco::vector<std::uint32_t> words_;
-  reloco::vector<cell> pending_; ///< Will be overwritten, and not read before.
+  reloco::vector<std::uint32_t> dropped_; ///< Which of `words_` nothing uses.
+  reloco::vector<cell> pending_;          ///< Will be overwritten, and not read before.
   reloco::vector<bool> live_values_;
   reloco::vector<bool> live_instructions_;
 };

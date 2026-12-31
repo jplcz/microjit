@@ -232,6 +232,9 @@ public:
     put((registers_ == width::w64 ? 0x3003U : 0x2003U) | rs1(to) | rd(to));
   }
 
+  /** @brief The address of this instruction. */
+  void address_here(reg to) noexcept { put(0x17U | rd(to)); }
+
   // --- Control ---
 
   [[nodiscard]] MICROJIT_API label new_label() noexcept;
@@ -253,6 +256,8 @@ public:
   /** @brief A jump to another function, which may be as far away as one that is called. Far ones change @p other. */
   void jump_to_function(label l, reg other) noexcept { go(reg::zero, other, l); }
   void jump(reg to) noexcept { put(0x67U | rs1(to)); }
+  /** @brief To @p to plus @p offset, a small number. */
+  void jump(reg to, std::int64_t offset) noexcept { put(0x67U | low_bits(offset, 12) << 20U | rs1(to)); }
   void call(reg to) noexcept { put(0x67U | rs1(to) | rd(reg::ra)); }
   void ret() noexcept { jump(reg::ra); }
   /** @brief An instruction that is illegal on every CPU. */

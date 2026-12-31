@@ -140,6 +140,8 @@ public:
   MICROJIT_API void move_immediate(reg to, std::uint32_t n, flags f) noexcept;
   /** @brief The word at @p from, which must come later, in a distance of less than 4 KiB. */
   MICROJIT_API void load_word(reg to, label from) noexcept;
+  /** @brief The address of this instruction plus @p bytes, from 4 up to 2048. */
+  MICROJIT_API void address_after(reg to, std::uint32_t bytes) noexcept;
   /** @brief All bits turned around. */
   MICROJIT_API void invert(flags f, reg to, shifted from) noexcept;
 
@@ -214,6 +216,8 @@ public:
   /** @brief Puts @p l here. Once for each label. */
   MICROJIT_API void bind(label l) noexcept;
   void jump(label l) noexcept { branch(fixup::kind::jump, 0, l); }
+  /** @brief The same, always in 4 bytes. */
+  void jump_long(label l) noexcept { branch(fixup::kind::jump, 0, l, true); }
   /** @brief Within 1 MiB. */
   void jump_if(cond c, label l) noexcept { branch(fixup::kind::conditional, static_cast<unsigned>(c), l); }
   void call(label l) noexcept { branch(fixup::kind::call, 0, l); }
@@ -294,7 +298,7 @@ private:
   MICROJIT_API void at_offset(access how, bool loads, reg r, reg base, std::int32_t offset) noexcept;
   MICROJIT_API void at_index(access how, bool loads, reg r, reg base, reg index, std::uint8_t shift) noexcept;
   MICROJIT_API void pair(unsigned first, reg a, reg b, reg base, std::int32_t offset) noexcept;
-  MICROJIT_API void branch(fixup::kind what, unsigned condition, label l) noexcept;
+  MICROJIT_API void branch(fixup::kind what, unsigned condition, label l, bool always_long = false) noexcept;
   [[nodiscard]] MICROJIT_API unsigned read(std::size_t at) const noexcept;
   MICROJIT_API void write(std::size_t at, unsigned bits) noexcept;
   [[nodiscard]] MICROJIT_API bool resolve(const fixup &f, std::uint32_t target) noexcept;
