@@ -8,49 +8,6 @@
 
 namespace detail {
 
-/** @brief Bytes that an access of type @p t may touch. A pointer has 4 or 8, by the target. */
-[[nodiscard]] constexpr std::int64_t most_bytes(type t) noexcept {
-  return t == type::f32 ? 4 : !is_integer(t) ? 8 : t <= type::i8 ? 1 : static_cast<std::int64_t>(integer_bits(t) / 8U);
-}
-
-/** @brief Bytes that an access of type @p t touches at least. */
-[[nodiscard]] constexpr std::int64_t least_bytes(type t) noexcept { return t == type::ptr ? 4 : most_bytes(t); }
-
-/** @brief A place in memory. */
-struct cell {
-  std::uint32_t where = 0; ///< The region.
-  std::uint32_t base = 0;
-  std::int32_t offset = 0;
-  type of = type::i32;
-  attributes order{};
-};
-
-/** @brief What the load or store @p in accesses. */
-[[nodiscard]] inline cell cell_of(const function &f, const instruction &in) noexcept {
-  const reloco::span<const std::uint32_t> words = f.operands(in);
-  return cell{words[0], words[in.op == opcode::load ? 2U : 3U], static_cast<std::int32_t>(words[1]), in.of,
-              in.flags & (attribute::little | attribute::big)};
-}
-[[nodiscard]] constexpr bool same_cell(const cell &a, const cell &b) noexcept {
-  return a.where == b.where && a.base == b.base && a.offset == b.offset && a.of == b.of && a.order == b.order;
-}
-/** @brief They may have a byte in common. */
-[[nodiscard]] constexpr bool may_touch(const cell &a, const cell &b) noexcept {
-  if (a.where != b.where || a.base != b.base) {
-    return a.where == b.where;
-  }
-  const std::int64_t apart = std::int64_t{b.offset} - a.offset;
-  // Addresses of 32 bits wrap around.
-  constexpr std::int64_t most = 0x7FFFFFFF;
-  return apart > most || apart < -most || (apart < most_bytes(a.of) && -apart < most_bytes(b.of));
-}
-/** @brief All that @p a touches is touched by @p b. */
-[[nodiscard]] constexpr bool is_inside(const cell &a, const cell &b) noexcept {
-  const std::int64_t apart = std::int64_t{a.offset} - b.offset;
-  return a.where == b.where && a.base == b.base &&
-         ((apart == 0 && a.of == b.of) || (apart >= 0 && apart + most_bytes(a.of) <= least_bytes(b.of)));
-}
-
 /** @brief The regions of @p m that are of the kind @p k, one bit each. */
 [[nodiscard]] inline std::uint64_t regions_of(const module &m, region_kind k) noexcept {
   std::uint64_t found = 0;

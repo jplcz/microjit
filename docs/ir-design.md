@@ -10,7 +10,7 @@ SPDX-License-Identifier: BSD-2-Clause
 (`eval.hpp`), the module with its builder and verifier (`module.hpp`, `builder.hpp`, `verifier.hpp`), the text format
 (`text.hpp`), the reference interpreter (`interpreter.hpp`) and an optimizer (`optimizer.hpp`). `microjit/codegen/` has
 the code generators for x86-64, AArch64, RISC-V (64 and 32 bits) and Cortex-M. Still missing in these are floating
-point, atomics, and variables with a home in memory (section 9). The rest is a proposal.
+point and atomics. The rest is a proposal.
 [Section 14](#14-decisions) lists what is decided and what is still open.
 
 This document defines the *input* of microjit: the intermediate representation (IR) that a program hands over to get
@@ -517,21 +517,35 @@ result comes back.
 If there is a way to a `get` on which nothing was set, `finish` says so, and names the block with the `get`. In a block
 that nothing leads to, variables that are not set there are 0.
 
-The rest of this section is not there yet. A variable could have a **home** in memory, such as a guest register in the
-context:
+A variable can have a **home** in memory, such as a guest register in the context:
 
 ```cpp
-ir::variable a0 = build.declare_home(ir::type::i32, ctx, state, 40);   // x10 of the register file
+const ir::address at{ctx, state, 40, ir::attribute::aligned};           // x10 of the register file
+const ir::variable a0 = build.declare_home(ir::type::i32, at);
 ```
 
-It would be loaded at its first use, kept in a value afterwards, and written back when it has changed: in each exit
-block that `build.guard_exit(...)` makes, before calls whose effects include its region, and before returns. So a
-recompiler can be written as simply as today's engine, one guest instruction at a time with `get` and `set`, and still
-gets registers instead of memory traffic, with precise exits. Homes exist only in the builder. The IR contains plain
-loads, stores and exit blocks.
+It behaves as if `get` were a load from there and `set` a store. But it is kept in a value for as long as nothing can
+see the difference:
 
-Slow paths work the same way. The frontend says what is plain memory and which engine functions do the rest, once, and
-every guest access goes through it:
+- It is loaded when it is needed and may not be known: before a loop rather than in it, and in an exit or slow block if
+  only that needs it.
+- If it may have been set, it is stored before a call whose effects include reading or writing its region, before a load
+  or store in the region that may touch it, and before the function ends, with `ret`, `tail_call` or `trap`. So an exit
+  block writes back all that has changed on some way there, without the frontend doing anything for it.
+- After a call that may write the region, or a store there, it is loaded again if it is needed.
+- A slow block may set it, and call what writes it. The code that enters such a block stores it before, and loads it
+  again after that. An engine function that only needs a part of the context should have a region of its own for that.
+
+So a recompiler can be written as simply as an interpreter, one guest instruction at a time with `get` and `set`, and
+still gets registers instead of memory traffic, with precise exits. Homes exist only in the builder. The IR contains
+plain loads, stores and exit blocks.
+
+The region has to be `private`, since a home may be loaded or stored at other times than the program says. The base is
+an argument of the function or a constant, and the same for all homes of a region, so that it is known that they do not
+overlap. A function can have 256.
+
+What follows is not there yet. Slow paths could work the same way. The frontend would say what is plain memory and which
+engine functions do the rest, once, and every guest access goes through it:
 
 ```cpp
 ir::guest_memory memory{mem, base_pointer, engine_read, engine_write};
@@ -634,7 +648,8 @@ What to notice:
   That is why `%a0` is a parameter of the loop although the loop overwrites it.
 - `%off` does not change in the loop, so the optimizer moves both address checks out of it. The regions tell it that
   the store to `@mem` does not change `@map` or `@ctx`.
-- With builder variables, the frontend writes none of the block parameters itself, only the stores in `^leave`.
+- With builder variables that have a home, the frontend writes none of the block parameters or the stores in `^leave`
+  itself.
 
 ### A device register
 

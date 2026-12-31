@@ -132,6 +132,7 @@ using microjit_test::look;
 using microjit_test::many;
 using microjit_test::memory;
 using microjit_test::mix;
+using microjit_test::peek;
 using microjit_test::state;
 using microjit_test::touch;
 using microjit_test::two_words;
@@ -149,6 +150,7 @@ public:
     set(externals, "many", address(many));
     set(externals, "touch", address(touch));
     set(externals, "look", address(look));
+    set(externals, "peek", address(peek));
     set(externals, "misaligned", address(misaligned));
     placed_.emplace_back(placed_code<backend>::try_place(context_, code.value(), externals).value());
   }

@@ -99,9 +99,21 @@ public:
    * the blocks where different values meet, and passes them. Every way to a `get` has to go through a `set`.
    *
    * An exit or slow block has the values from where it is entered. What a slow block sets does not come back with
-   * `resume`; only its result does.
+   * `resume`, other than its result and variables with a home.
    */
   [[nodiscard]] MICROJIT_API variable declare(type t) noexcept;
+  /**
+   * @brief A variable that is a place in memory: `get` is like a load from @p at, and `set` like a store there.
+   *
+   * Only, it is kept in a value for as long as nothing can see the difference. It is loaded when it is needed, and
+   * stored, if it has been set, where the function ends and before anything that may read or write it: a call whose
+   * effects include its region, or a load or store there that may touch it. So it has its value also when an exit
+   * block returns, and a slow block may set it.
+   *
+   * The region has to be private. The base of @p at is an argument of the function or a constant, and the same for all
+   * homes in one region, none of which may overlap. There can be 256.
+   */
+  [[nodiscard]] MICROJIT_API variable declare_home(type t, const address &at) noexcept;
   MICROJIT_API void set(variable v, value to) noexcept;
   [[nodiscard]] MICROJIT_API value get(variable v) noexcept;
 
@@ -217,6 +229,10 @@ public:
   [[nodiscard]] MICROJIT_API type type_of(value v) const noexcept;
 
 private:
+  /** @brief What is wrong with the home @p at of a variable of type @p t; null if nothing is. */
+  [[nodiscard]] MICROJIT_API const char *RELOCO_STATIC_STR check_home(type t, const address &at) const noexcept;
+  /** @brief Remembers that a home may be another after @p in, which has just been appended. */
+  [[nodiscard]] MICROJIT_API reloco::result<void> try_note_effect(const instruction &in) noexcept;
   /** @brief The cell of @p v in the current block; none, with a problem, if it cannot be used there. */
   [[nodiscard]] MICROJIT_API reloco::optional<std::uint32_t> cell_here(variable v) noexcept;
   [[nodiscard]] bool has_ended() const noexcept {

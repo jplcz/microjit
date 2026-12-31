@@ -142,6 +142,7 @@ public:
     set(externals, "many", address(many));
     set(externals, "touch", address(touch));
     set(externals, "look", address(look));
+    set(externals, "peek", address(peek));
     set(externals, "misaligned", address(misaligned));
     set(externals, "garbage", address(garbage));
     set(externals, "fill", address(fill));
@@ -1066,14 +1067,20 @@ template <class Target> void check_variables(std::uint32_t most) {
     ir::module m = ir::module::try_create(reloco::default_allocator(), ir::profiles::kernel_1).value();
     ASSERT_STREQ(program.build(m, seed), "fine") << "seed " << seed;
     const compiled<Target> c(std::move(m));
-    const auto f = c.template function<std::uint64_t(std::uint64_t, std::uint64_t, std::uint64_t)>("f");
+    const auto f =
+        c.template function<std::uint64_t(unsigned char *, std::uint64_t, std::uint64_t, std::uint64_t)>("f");
+    random_inputs inputs(seed);
     std::mt19937_64 random(seed);
     for (int round = 0; round < 6; ++round) {
       const std::uint64_t a = random();
       const std::uint64_t b = random() % 8U;
       const std::uint64_t d = random() % 3U;
       const std::vector<std::uint64_t> arguments{a, b, d};
-      ASSERT_EQ(f(a, b, d), program.run(arguments)) << "seed " << seed << ", round " << round;
+      inputs.next();
+      memory here = inputs.bytes();
+      memory there = here;
+      ASSERT_EQ(f(here.data(), a, b, d), program.run(arguments, there)) << "seed " << seed << ", round " << round;
+      ASSERT_EQ(here, there) << "seed " << seed << ", round " << round;
     }
   }
 }

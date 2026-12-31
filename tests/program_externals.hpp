@@ -32,6 +32,17 @@ inline bool touch(unsigned char *memory, std::uint32_t n) {
     return memory[n % 256U] % 2U == 1U;
   }
 }
+/// Reads the first 64 bytes, and all of `@ctx`.
+inline std::uint64_t peek(const unsigned char *memory) {
+  std::uint64_t all = 1;
+  RELOCO_UNSAFE("the programs pass the memory of the test") {
+    for (std::size_t i = 0; i < 64; ++i) {
+      all = mix(memory[i], all);
+      all = mix(memory[i + 256U], all);
+    }
+  }
+  return all;
+}
 /// Reads all of `@ctx`, and leaves in `@m` what it saw.
 inline std::uint64_t look(unsigned char *memory) {
   std::uint64_t all = 0;

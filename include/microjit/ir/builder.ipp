@@ -96,12 +96,83 @@ MICROJIT_API variable builder::declare(type t) noexcept {
     fail(reloco::error::invalid_argument, "the function is too large");
     return {};
   }
-  const reloco::result<void> added = body().variables_.types.try_push_back(t);
+  const reloco::result<void> listed = body().variables_.home_of.try_push_back(handle<void>::none);
+  const reloco::result<void> added = listed ? body().variables_.types.try_push_back(t) : listed;
   if (!added) {
     fail(added.error(), "out of memory");
     return {};
   }
   return variable{index};
+}
+
+MICROJIT_API const char *RELOCO_STATIC_STR builder::check_home(type t, const address &at) const noexcept {
+  constexpr std::size_t most_homes = 256; // as `home_set` has
+  if (at.where.index >= m_.regions_.size() || m_.regions_[at.where.index].kind != region_kind::private_) {
+    return "a home needs a private region of this module";
+  }
+  if (t == type::i1) {
+    return "i1 cannot be loaded or stored";
+  }
+  if (at.flags.contains(attribute::little | attribute::big)) {
+    return "an access has one byte order";
+  }
+  if (at.flags.intersects(attribute::volatile_ | attribute::has_slow)) {
+    return "a home is not volatile";
+  }
+  if (at.base.index >= body().values_.size() || type_of(at.base) != type::ptr) {
+    return "the base of a home is a pointer";
+  }
+  const value_info base = body().values_[at.base.index];
+  if (base.kind != value_kind::constant && (base.kind != value_kind::parameter || base.definition != 0U)) {
+    return "the base of a home is an argument of the function or a constant";
+  }
+  if (body().variables_.homes.size() >= most_homes) {
+    return "too many variables with a home";
+  }
+  const detail::cell wanted{at.where.index, at.base.index, at.offset, t, {}};
+  for (const detail::variable_home &each : body().variables_.homes) {
+    if (detail::may_touch(each.at, wanted)) {
+      return "two homes overlap, or are in one region with different bases";
+    }
+  }
+  return nullptr;
+}
+
+MICROJIT_API variable builder::declare_home(type t, const address &at) noexcept {
+  if (failed_) {
+    return {};
+  }
+  const char *RELOCO_STATIC_STR wrong = check_home(t, at);
+  if (wrong != nullptr) {
+    fail(reloco::error::invalid_argument, wrong);
+    return {};
+  }
+  const variable added = declare(t);
+  if (failed_) {
+    return {};
+  }
+  const detail::cell place{at.where.index, at.base.index, at.offset, t,
+                           at.flags & (attribute::little | attribute::big)};
+  body().variables_.home_of[added.index] = static_cast<std::uint32_t>(body().variables_.homes.size());
+  const reloco::result<void> listed =
+      body().variables_.homes.try_push_back(detail::variable_home{place, at.flags, added.index});
+  if (!listed) {
+    fail(listed.error(), "out of memory");
+    return {};
+  }
+  return added;
+}
+
+MICROJIT_API reloco::result<void> builder::try_note_effect(const instruction &in) noexcept {
+  const bool other = in.op == opcode::detour || in.op == opcode::store || in.flags.contains(attribute::has_slow);
+  if (body().variables_.homes.empty() || !(is_call(in.op) || other)) {
+    return {};
+  }
+  if (body().variables_.last_effect.size() < body().blocks_.size()) {
+    RELOCO_RETURN_IF_ERROR(body().variables_.last_effect.try_resize(body().blocks_.size(), 0U));
+  }
+  body().variables_.last_effect[in.parent] = static_cast<std::uint32_t>(body().instructions_.size());
+  return {};
 }
 
 MICROJIT_API reloco::optional<std::uint32_t> builder::cell_here(variable v) noexcept {
@@ -139,12 +210,13 @@ MICROJIT_API void builder::set(variable v, value to) noexcept {
   }
   const auto at = static_cast<std::uint32_t>(body().instructions_.size());
   const reloco::result<void> added =
-      body().variables_.sets.try_push_back(detail::variable_set{cell.value(), at, to.index});
+      body().variables_.sets.try_push_back(detail::variable_set{cell.value(), at, to.index, false});
   if (!added) {
     fail(added.error(), "out of memory");
     return;
   }
   body().variables_.cells[cell.value()].latest = to.index;
+  body().variables_.cells[cell.value()].latest_at = at;
 }
 
 MICROJIT_API value builder::get(variable v) noexcept {
@@ -152,19 +224,30 @@ MICROJIT_API value builder::get(variable v) noexcept {
   if (!cell) {
     return {};
   }
-  if (body().variables_.cells[cell.value()].latest == handle<void>::none) {
-    const auto entered = static_cast<std::uint32_t>(body().values_.size());
-    const reloco::result<void> added =
-        body().try_add_value(value_kind::parameter, body().variables_.types[v.index], current_);
-    if (!added) {
-      fail(added.error(), "out of memory");
-      return {};
-    }
-    body().variables_.cells[cell.value()].latest = entered;
-    body().variables_.cells[cell.value()].entered = entered;
+  const detail::variable_cell known = body().variables_.cells[cell.value()];
+  const bool has_home = body().variables_.home_of[v.index] != handle<void>::none;
+  const std::uint32_t changed =
+      has_home && current_ < body().variables_.last_effect.size() ? body().variables_.last_effect[current_] : 0U;
+  if (known.latest != handle<void>::none && known.latest_at >= changed) {
+    return value{known.latest};
+  }
+  const auto at = static_cast<std::uint32_t>(body().instructions_.size());
+  const auto stands = static_cast<std::uint32_t>(body().values_.size());
+  reloco::result<void> added = body().try_add_value(value_kind::parameter, body().variables_.types[v.index], current_);
+  if (added && has_home) {
+    added = body().variables_.sets.try_push_back(detail::variable_set{cell.value(), at, stands, true});
+  }
+  if (!added) {
+    fail(added.error(), "out of memory");
+    return {};
+  }
+  body().variables_.cells[cell.value()].latest = stands;
+  body().variables_.cells[cell.value()].latest_at = at;
+  if (!has_home) {
+    body().variables_.cells[cell.value()].entered = stands;
     body().variables_.cells[cell.value()].read_in = current_;
   }
-  return value{body().variables_.cells[cell.value()].latest};
+  return value{stands};
 }
 
 MICROJIT_API instruction builder::start(opcode op, type t, std::uint8_t sub, attributes flags) noexcept {
@@ -238,7 +321,10 @@ MICROJIT_API value builder::end(instruction in) noexcept {
     fail(reloco::error::invalid_argument, wrong);
     return {};
   }
-  const reloco::result<void> added = body().try_append(in);
+  reloco::result<void> added = body().try_append(in);
+  if (added) {
+    added = try_note_effect(in);
+  }
   if (!added) {
     fail(added.error(), "out of memory");
     return {};

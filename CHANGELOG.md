@@ -34,5 +34,7 @@
 - `link @next = @resolver`: calls and tail calls whose target can be changed while the code runs, with
   `placed_code::try_set_link` and `try_reset_link`.
 - `builder::declare`, `set` and `get`: variables, so that a frontend does not have to work out the parameters of blocks.
+- `builder::declare_home`: variables that are places in memory, such as guest registers. They are kept in values, and
+  loaded and stored only where it matters.
 - Fixed: the optimizer lost a loop with two entries if one of them turned out never to be taken.
 - `codegen/placement.hpp`: puts generated code into executable memory, through an OS backend.

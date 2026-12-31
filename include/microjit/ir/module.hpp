@@ -235,6 +235,43 @@ using variable = handle<struct variable_tag>;
 
 namespace detail {
 
+/** @brief Bytes that an access of type @p t may touch. A pointer has 4 or 8, by the target. */
+[[nodiscard]] constexpr std::int64_t most_bytes(type t) noexcept {
+  return t == type::f32 ? 4 : !is_integer(t) ? 8 : t <= type::i8 ? 1 : static_cast<std::int64_t>(integer_bits(t) / 8U);
+}
+
+/** @brief Bytes that an access of type @p t touches at least. */
+[[nodiscard]] constexpr std::int64_t least_bytes(type t) noexcept { return t == type::ptr ? 4 : most_bytes(t); }
+
+/** @brief A place in memory. */
+struct cell {
+  std::uint32_t where = 0; ///< The region.
+  std::uint32_t base = 0;
+  std::int32_t offset = 0;
+  type of = type::i32;
+  attributes order{};
+};
+
+[[nodiscard]] constexpr bool same_cell(const cell &a, const cell &b) noexcept {
+  return a.where == b.where && a.base == b.base && a.offset == b.offset && a.of == b.of && a.order == b.order;
+}
+/** @brief They may have a byte in common. */
+[[nodiscard]] constexpr bool may_touch(const cell &a, const cell &b) noexcept {
+  if (a.where != b.where || a.base != b.base) {
+    return a.where == b.where;
+  }
+  const std::int64_t apart = std::int64_t{b.offset} - a.offset;
+  // Addresses of 32 bits wrap around.
+  constexpr std::int64_t most = 0x7FFFFFFF;
+  return apart > most || apart < -most || (apart < most_bytes(a.of) && -apart < most_bytes(b.of));
+}
+/** @brief All that @p a touches is touched by @p b. */
+[[nodiscard]] constexpr bool is_inside(const cell &a, const cell &b) noexcept {
+  const std::int64_t apart = std::int64_t{a.offset} - b.offset;
+  return a.where == b.where && a.base == b.base &&
+         ((apart == 0 && a.of == b.of) || (apart >= 0 && apart + most_bytes(a.of) <= least_bytes(b.of)));
+}
+
 /** @brief One variable in one block. */
 struct variable_cell {
   static constexpr std::uint32_t none = handle<void>::none;
@@ -246,6 +283,7 @@ struct variable_cell {
   std::uint32_t read_in = none; ///< A block with the `get` that needs `entered`.
   std::uint32_t first_set = 0;  ///< Its part of the sorted `variable_set`s, once they are.
   std::uint32_t set_count = 0;
+  std::uint32_t latest_at = 0; ///< The number of instructions when `latest` was found out, if there is a home.
 };
 
 /** @brief From the instruction @p at on, which may not be there yet, the variable of @p cell is @p to in its block. */
@@ -253,13 +291,21 @@ struct variable_set {
   std::uint32_t cell = 0;
   std::uint32_t at = 0;
   std::uint32_t to = 0;
+  bool is_read = false; ///< Rather, `to` stands for what a variable with a home is there.
+};
+
+/** @brief Where the variable @p of is when nothing can see the difference. */
+struct variable_home {
+  cell at{};
+  attributes flags{};
+  std::uint32_t of = 0;
 };
 
 /** @brief What a `builder` knows about the variables of a function that is not finished. */
 class RELOCO_OWNER variable_table {
 public:
   explicit variable_table(reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept
-      : types(alloc), cells(alloc), sets(alloc), numbers_(alloc) {}
+      : types(alloc), cells(alloc), sets(alloc), homes(alloc), home_of(alloc), last_effect(alloc), numbers_(alloc) {}
 
   /** @brief The index of the cell of @p v in @p b, which is added if it is new. */
   [[nodiscard]] reloco::result<std::uint32_t> try_cell(std::uint32_t b, std::uint32_t v) noexcept {
@@ -282,6 +328,9 @@ public:
   reloco::vector<type> types; ///< By variable.
   reloco::vector<variable_cell> cells;
   reloco::vector<variable_set> sets; ///< In the order in which they were made.
+  reloco::vector<variable_home> homes;
+  reloco::vector<std::uint32_t> home_of;     ///< By variable: the index of its home, or none.
+  reloco::vector<std::uint32_t> last_effect; ///< By block: after which instruction a home may have been written, or 0.
 
 private:
   struct mixed {
@@ -341,6 +390,15 @@ private:
   reloco::vector<std::uint32_t> operands_;
   detail::variable_table variables_; ///< Nothing once `builder::finish` is done.
 };
+
+namespace detail {
+/** @brief What the load or store @p in accesses. */
+[[nodiscard]] inline cell cell_of(const function &f, const instruction &in) noexcept {
+  const reloco::span<const std::uint32_t> words = f.operands(in);
+  return cell{words[0], words[in.op == opcode::load ? 2U : 3U], static_cast<std::int32_t>(words[1]), in.of,
+              in.flags & (attribute::little | attribute::big)};
+}
+} // namespace detail
 
 /** @brief Regions, externals and functions that are compiled together. All memory comes from the given allocator. */
 class RELOCO_OWNER module {

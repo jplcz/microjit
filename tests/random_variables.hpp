@@ -7,13 +7,20 @@
 /** @file random_variables.hpp
  * @brief Random programs whose blocks only use the variables of a builder. They can be built, in a random order, and
  * run directly, on variables that are just that.
+ *
+ * In most, some variables have a home in the region `@own`, which is all of the `memory_size` bytes that the first
+ * argument leads to. Loads, stores and the externals of `program_externals.hpp` use them there.
  */
+
+#include "program_externals.hpp"
+#include "program_runner.hpp"
 
 #include <microjit/ir/builder.hpp>
 #include <microjit/ir/module.hpp>
 #include <microjit/ir/profile.hpp>
 
 #include <reloco/default_allocator.hpp>
+#include <reloco/span.hpp>
 
 #include <gtest/gtest.h>
 
@@ -28,7 +35,7 @@ namespace microjit_test {
 
 namespace ir = microjit::ir;
 
-/// `@f(i64, i64, i64) -> i64`, which always returns.
+/// `@f(ptr, i64, i64, i64) -> i64`, which always returns.
 class variable_program {
 public:
   using numbers = std::vector<std::uint64_t>;
@@ -39,7 +46,10 @@ public:
     for (std::uint32_t v = 0; v < variables; ++v) {
       const std::vector<ir::type> all = {ir::type::i8, ir::type::i32, ir::type::i64, ir::type::i32};
       types_.push_back(all.at(v < all.size() ? v : below(4)));
+      has_home_.push_back(seed % 4U != 0U && below(3) != 0U);
+      is_in_memory_.push_back(has_home_.at(v) && below(2) == 0U);
     }
+    uses_memory_ = seed % 4U != 0U;
     normal_ = 1U + below(9);
     exits_ = 1U + below(3);
     slow_ = 1U + below(3);
@@ -57,30 +67,37 @@ public:
 
   /// What is wrong with the function, or "fine".
   const char *RELOCO_STATIC_STR build(ir::module &m, std::uint32_t seed) const {
-    const std::vector<ir::type> wide(argument_count, ir::type::i64);
+    const std::vector<ir::type> parameters{ir::type::ptr, ir::type::i64, ir::type::i64, ir::type::i64};
     const std::vector<ir::type> one{ir::type::i64};
-    const auto added = m.try_add_function("f", wide, one, ir::symbol_kind::host);
+    if (!add_externals(m)) {
+      return "out of memory";
+    }
+    const auto added = m.try_add_function("f", parameters, one, ir::symbol_kind::host);
     if (!added) {
       return "out of memory";
     }
     const ir::symbol self = added.value();
     ir::builder build(m, self);
     std::vector<ir::variable> variables;
-    for (const ir::type t : types_) {
-      variables.push_back(build.declare(t));
+    for (std::uint32_t v = 0; v < types_.size(); ++v) {
+      const ir::address at{own, build.parameter(0), offset_of(v), attributes_of(v)};
+      variables.push_back(has_home_.at(v) ? build.declare_home(types_.at(v), at) : build.declare(types_.at(v)));
     }
     const ir::variable fuel = build.declare(ir::type::i32);
     for (std::uint32_t v = 0; v < types_.size(); ++v) {
-      const ir::value from = build.parameter(v % std::uint32_t{argument_count});
+      if (is_in_memory_.at(v)) {
+        continue;
+      }
+      const ir::value from = build.parameter(1U + v % std::uint32_t{argument_count});
       build.set(variables.at(v), types_.at(v) == ir::type::i64 ? from : build.trunc(types_.at(v), from));
     }
     const ir::value n1 = build.constant(ir::type::i32, most_blocks);
     build.set(fuel, n1);
     std::vector<ir::block> places;
     for (const block &each : blocks_) {
-      const std::vector<ir::type> parameters(each.has_parameter ? 1U : 0U, ir::type::i64);
+      const std::vector<ir::type> takes(each.has_parameter ? 1U : 0U, ir::type::i64);
       const std::vector<ir::type> results(each.kind == ir::block_kind::slow ? 1U : 0U, ir::type::i32);
-      places.push_back(build.add_block(each.kind, parameters, results));
+      places.push_back(build.add_block(each.kind, takes, results));
     }
     pass(build, places, variables, 0);
 
@@ -113,40 +130,43 @@ public:
     return end ? "fine" : end.error().message;
   }
 
-  /// The result, on real variables.
-  [[nodiscard]] std::uint64_t run(const numbers &arguments) const {
-    numbers now;
+  /// The result, on real variables, and on @p bytes, which it changes.
+  [[nodiscard]] std::uint64_t run(const numbers &arguments, memory &bytes) const {
+    machine now{numbers(types_.size()), bytes};
     for (std::uint32_t v = 0; v < types_.size(); ++v) {
-      now.push_back(cut(v, arguments.at(v % argument_count)));
+      if (!is_in_memory_.at(v)) {
+        put(now, v, arguments.at(v % argument_count));
+      }
     }
     std::uint32_t at = 0;
     std::uint32_t fuel = most_blocks;
-    std::uint64_t passed = now.at(2);
+    std::uint64_t passed = value(now, 2);
     while (true) {
       const block &each = blocks_.at(at);
       if (each.has_parameter) {
-        now.at(2) = passed;
+        put(now, 2, passed);
       }
       if (each.kind == ir::block_kind::normal) {
         if (fuel == 0U) {
           at = normal_;
-          passed = now.at(2);
+          passed = value(now, 2);
           continue;
         }
         --fuel;
       }
-      passed = now.at(2);
       std::uint32_t next = none;
       for (const step &s : each.steps) {
         next = execute(now, s);
-        passed = now.at(2);
         if (next != none) {
           break;
         }
       }
       if (next == none) {
-        return mixed(now);
+        const std::uint64_t result = mixed(now);
+        bytes = now.bytes;
+        return result;
       }
+      passed = value(now, 2);
       at = next;
     }
   }
@@ -154,8 +174,31 @@ public:
 private:
   static constexpr std::uint32_t none = ~std::uint32_t{0};
   static constexpr std::uint32_t most_blocks = 40;
+  static constexpr ir::region own{0};
 
-  enum class what : std::uint8_t { set, copy, number, guard, detour, jump, branch, choose, leave, resume };
+  struct machine {
+    numbers variables;
+    memory bytes;
+  };
+
+  enum class what : std::uint8_t {
+    set,
+    copy,
+    number,
+    peek,
+    look,
+    touch,
+    load,
+    store,
+    guard,
+    detour,
+    load_or_detour,
+    jump,
+    branch,
+    choose,
+    leave,
+    resume
+  };
   /// Variable 0 is an i8, 1 an i32 and 2 an i64, which is also what a block with a parameter is given.
   struct step {
     what does = what::set;
@@ -163,7 +206,8 @@ private:
     std::uint32_t to = 0;
     std::uint32_t a = 0;
     std::uint32_t b = 0;
-    std::uint32_t number = 0;
+    std::uint32_t number = 0; ///< Also an offset.
+    bool by_other_pointer = false;
     std::vector<std::uint32_t> targets;
   };
   struct block {
@@ -217,10 +261,19 @@ private:
     s.op = all.at(below(4));
     const std::uint32_t chosen = below(10);
     s.does = chosen < 4U ? what::set : chosen < 6U ? what::copy : chosen < 7U ? what::number : what::set;
-    if (chosen >= 8U && kind != ir::block_kind::exit) {
+    if (uses_memory_ && below(3) == 0U) {
+      const std::vector<what> uses{what::peek, what::look, what::touch, what::load, what::store};
+      s.does = uses.at(below(5));
+      s.number = static_cast<std::uint32_t>(offset_of(any())) + (below(3) == 0U ? below(8) : 0U);
+      s.by_other_pointer = below(4) == 0U;
+    } else if (chosen >= 8U && kind != ir::block_kind::exit) {
       s.does = chosen == 8U || kind == ir::block_kind::slow ? what::guard : what::detour;
       s.a = any();
       s.to = 1;
+      if (s.does == what::detour && uses_memory_ && below(2) == 0U) {
+        s.does = what::load_or_detour;
+        s.number = static_cast<std::uint32_t>(offset_of(any()));
+      }
       s.targets.push_back(s.does == what::guard ? normal_ + below(exits_) : normal_ + exits_ + below(slow_));
     }
     return s;
@@ -230,42 +283,60 @@ private:
     const unsigned bits = ir::integer_bits(types_.at(v));
     return bits >= 64U ? n : n & ((std::uint64_t{1} << bits) - 1U);
   }
-  [[nodiscard]] std::uint64_t mixed(const numbers &now) const {
+  [[nodiscard]] std::uint64_t mixed(const machine &now) const {
     std::uint64_t sum = 0;
-    for (const std::uint64_t n : now) {
-      sum = sum * 31U + n;
+    for (std::uint32_t v = 0; v < types_.size(); ++v) {
+      sum = sum * 31U + value(now, v);
     }
     return sum;
   }
 
   /// The block to go to, or none.
-  std::uint32_t execute(numbers &now, const step &s) const {
+  std::uint32_t execute(machine &now, const step &s) const {
     switch (s.does) {
     case what::set: {
-      const std::uint64_t a = now.at(s.a);
-      const std::uint64_t b = now.at(s.b);
-      now.at(s.to) = cut(s.to, s.op == ir::int_op::add    ? a + b
-                               : s.op == ir::int_op::xor_ ? a ^ b
-                               : s.op == ir::int_op::mul  ? a * b
-                                                          : a - b);
+      const std::uint64_t a = value(now, s.a);
+      const std::uint64_t b = value(now, s.b);
+      put(now, s.to,
+          s.op == ir::int_op::add    ? a + b
+          : s.op == ir::int_op::xor_ ? a ^ b
+          : s.op == ir::int_op::mul  ? a * b
+                                     : a - b);
       return none;
     }
     case what::copy:
-      now.at(s.to) = now.at(s.a);
+      put(now, s.to, value(now, s.a));
       return none;
     case what::number:
-      now.at(s.to) = cut(s.to, s.number);
+      put(now, s.to, s.number);
+      return none;
+    case what::peek:
+      put(now, 2, peek(now.bytes.data()));
+      return none;
+    case what::look:
+      put(now, 2, look(now.bytes.data()));
+      return none;
+    case what::touch:
+      put(now, 1, touch(now.bytes.data(), static_cast<std::uint32_t>(value(now, 1) & 63U)) ? 1U : 0U);
+      return none;
+    case what::load:
+      put(now, s.to, read(now, s.to, s.number));
+      return none;
+    case what::store:
+      write(now, s.a, s.number, value(now, s.a));
       return none;
     case what::guard:
       return holds(now, s) ? none : s.targets.at(0);
     case what::detour:
-      return detour(now, s);
+      return detour(now, s, value(now, s.to));
+    case what::load_or_detour:
+      return detour(now, s, holds(now, s) ? read(now, 1, s.number) : 0U);
     case what::jump:
       return s.targets.at(0);
     case what::branch:
       return s.targets.at(holds(now, s) ? 0 : 1);
     case what::choose: {
-      const std::uint64_t n = now.at(1) & 7U;
+      const std::uint64_t n = value(now, 1) & 7U;
       return s.targets.at(n + 1U < s.targets.size() ? static_cast<std::size_t>(n) + 1U : 0U);
     }
     case what::leave:
@@ -274,23 +345,66 @@ private:
     }
     return none;
   }
-  [[nodiscard]] static bool holds(const numbers &now, const step &s) { return (now.at(s.a) & 3U) != 0U; }
+  [[nodiscard]] bool holds(const machine &now, const step &s) const { return (value(now, s.a) & 3U) != 0U; }
 
-  /// A slow block has its own variables, and gives back variable 1. It may also leave.
-  std::uint32_t detour(numbers &now, const step &s) const {
+  /// A slow block has its own variables, other than those with a home, and gives back variable 1. It may also leave.
+  std::uint32_t detour(machine &now, const step &s, std::uint64_t fast) const {
     if (holds(now, s)) {
+      put(now, s.to, fast);
       return none;
     }
-    numbers own = now;
+    const numbers before = now.variables;
     for (const step &each : blocks_.at(s.targets.at(0)).steps) {
-      const std::uint32_t next = execute(own, each);
+      const std::uint32_t next = execute(now, each);
       if (next != none) {
-        now = own;
         return next;
       }
     }
-    now.at(s.to) = own.at(1);
+    const std::uint64_t result = value(now, 1);
+    now.variables = before;
+    put(now, s.to, result);
     return none;
+  }
+
+  static bool add_externals(ir::module &m) {
+    if (m.regions().empty() && !m.try_add_region("own", ir::region_kind::private_).has_value()) {
+      return false;
+    }
+    const std::vector<ir::type> pointer{ir::type::ptr};
+    const std::vector<ir::type> both{ir::type::ptr, ir::type::i32};
+    const std::vector<ir::type> number{ir::type::i64};
+    const std::vector<ir::type> flag{ir::type::i1};
+    return m.try_add_external("peek", pointer, number, ir::effects{1, 0}).has_value() &&
+           m.try_add_external("look", pointer, number, ir::effects{1, 1}).has_value() &&
+           m.try_add_external("touch", both, flag, ir::effects{1, 1}).has_value();
+  }
+  [[nodiscard]] static std::int32_t offset_of(std::uint32_t v) {
+    return static_cast<std::int32_t>(8U * v + (v % 2U == 0U ? 0U : 256U));
+  }
+  [[nodiscard]] static ir::attributes attributes_of(std::uint32_t v) {
+    return v % 3U == 0U ? ir::attributes(ir::attribute::little) : ir::attribute::aligned | ir::attribute::little;
+  }
+  [[nodiscard]] std::uint64_t read(const machine &now, std::uint32_t like, std::uint32_t offset) const {
+    std::uint64_t n = 0;
+    for (std::uint32_t k = ir::integer_bits(types_.at(like)) / 8U; k-- > 0U;) {
+      n = n << 8U | now.bytes.at(std::size_t{offset} + k);
+    }
+    return n;
+  }
+  void write(machine &now, std::uint32_t like, std::uint32_t offset, std::uint64_t n) const {
+    for (std::uint32_t k = 0; k < ir::integer_bits(types_.at(like)) / 8U; ++k) {
+      now.bytes.at(std::size_t{offset} + k) = static_cast<unsigned char>(n >> 8U * k);
+    }
+  }
+  [[nodiscard]] std::uint64_t value(const machine &now, std::uint32_t v) const {
+    return has_home_.at(v) ? read(now, v, static_cast<std::uint32_t>(offset_of(v))) : now.variables.at(v);
+  }
+  void put(machine &now, std::uint32_t v, std::uint64_t n) const {
+    if (has_home_.at(v)) {
+      write(now, v, static_cast<std::uint32_t>(offset_of(v)), n);
+    } else {
+      now.variables.at(v) = cut(v, n);
+    }
   }
 
   static ir::value condition(ir::builder &build, const std::vector<ir::variable> &variables, const step &s) {
@@ -353,6 +467,43 @@ private:
       build.set(variables.at(s.to), n3);
       break;
     }
+    case what::peek:
+    case what::look: {
+      const ir::symbol callee = build.owner().find(s.does == what::peek ? "peek" : "look").value();
+      const ir::value seen = build.call(callee, {build.parameter(0)});
+      build.set(variables.at(2), seen);
+      break;
+    }
+    case what::touch: {
+      const ir::symbol callee = build.owner().find("touch").value();
+      const ir::value n = build.get(variables.at(1));
+      const ir::value most = build.constant(ir::type::i32, 63);
+      const ir::value low = build.integer(ir::int_op::and_, n, most);
+      const ir::value odd = build.call(callee, {build.parameter(0), low});
+      const ir::value wide = build.zext(ir::type::i32, odd);
+      build.set(variables.at(1), wide);
+      break;
+    }
+    case what::load: {
+      const ir::address from = place(build, s);
+      const ir::value loaded = build.load(types_.at(s.to), from);
+      build.set(variables.at(s.to), loaded);
+      break;
+    }
+    case what::store: {
+      const ir::address to = place(build, s);
+      const ir::value stored = build.get(variables.at(s.a));
+      build.store(stored, to);
+      break;
+    }
+    case what::load_or_detour: {
+      const ir::value fast = condition(build, variables, s);
+      const std::vector<ir::value> values = passed(build, variables, s.targets.at(0));
+      const ir::address from = place(build, s);
+      const ir::value loaded = build.load(ir::type::i32, from, fast, places.at(s.targets.at(0)), {values});
+      build.set(variables.at(s.to), loaded);
+      break;
+    }
     case what::guard: {
       const ir::value goes_on = condition(build, variables, s);
       const std::vector<ir::value> values = passed(build, variables, s.targets.at(0));
@@ -400,6 +551,16 @@ private:
     }
   }
 
+  static ir::address place(ir::builder &build, const step &s) {
+    const auto offset = static_cast<std::int32_t>(s.number);
+    if (!s.by_other_pointer) {
+      return {own, build.parameter(0), offset, ir::attribute::little};
+    }
+    const ir::value index = build.constant(ir::type::i32, 8);
+    const ir::value pointer = build.ptradd(build.parameter(0), index);
+    return {own, pointer, offset - 8, ir::attribute::little};
+  }
+
   void append_switch(ir::builder &build, const std::vector<ir::block> &places,
                      const std::vector<ir::variable> &variables, const step &s) const {
     const ir::value n = build.get(variables.at(1));
@@ -416,6 +577,9 @@ private:
 
   std::mt19937 random_;
   std::vector<ir::type> types_;
+  std::vector<bool> has_home_;
+  std::vector<bool> is_in_memory_; ///< What a home has at first counts.
+  bool uses_memory_ = false;
   std::uint32_t normal_ = 0;
   std::uint32_t exits_ = 0;
   std::uint32_t slow_ = 0;

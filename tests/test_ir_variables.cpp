@@ -269,6 +269,283 @@ TEST_F(IrVariables, ReadBeforeSet) {
   EXPECT_EQ(done.error().block_index, reads.index);
 }
 
+/// Functions of a pointer to the region `@own`, where variables have their homes.
+class IrHomes : public IrVariables {
+protected:
+  static constexpr region own{0};
+  symbol self{};
+
+  void SetUp() override {
+    ASSERT_TRUE(m.try_add_region("own", region_kind::private_).value() == own);
+    const types parameters{type::ptr, type::i32};
+    const types word{type::i32};
+    self = m.try_add_function("f", parameters, word).value();
+  }
+  /// An external with this name and these effects on the region.
+  symbol external(const char *RELOCO_STATIC_STR name, std::uint64_t reads, std::uint64_t writes) {
+    const types pointer{type::ptr};
+    return m.try_add_external(name, pointer, {}, effects{reads, writes}).value();
+  }
+  /// How often @p b, or any block, has @p op.
+  [[nodiscard]] std::uint32_t count(opcode op, block b = {}) const {
+    std::uint32_t found = 0;
+    for (const instruction &in : m.functions()[0].instructions()) {
+      found += in.op == op && (!b.valid() || in.parent == b.index) ? 1U : 0U;
+    }
+    return found;
+  }
+};
+
+// Guest registers in the loop of an emulator: one is only read, one is changed, and one only matters outside.
+TEST_F(IrHomes, StayInValuesInALoop) {
+  builder build(m, self);
+  const variable sum = build.declare_home(type::i32, {own, build.parameter(0), 0, attribute::aligned});
+  const variable step = build.declare_home(type::i32, {own, build.parameter(0), 4, attribute::aligned});
+  const variable other = build.declare_home(type::i32, {own, build.parameter(0), 8, attribute::aligned});
+  const variable left = build.declare(type::i32);
+  const block loop = build.add_block();
+  const block done = build.add_block();
+  const block leave = build.add_block(block_kind::exit);
+  build.set(left, build.parameter(1));
+  build.br(loop);
+  build.switch_to(loop);
+  const value zero = build.constant(type::i32, 0);
+  const value before = build.get(sum);
+  const value by = build.get(step);
+  const value after = build.integer(int_op::add, before, by);
+  build.set(sum, after);
+  const value positive = build.icmp(int_cond::sge, after, zero);
+  build.guard(positive, leave, {});
+  const value one = build.constant(type::i32, 1);
+  const value now = build.get(left);
+  const value fewer = build.integer(int_op::sub, now, one);
+  build.set(left, fewer);
+  const value more = build.icmp(int_cond::ne, fewer, zero);
+  build.br_if(more, loop, {}, done, {});
+  build.switch_to(done);
+  build.ret({zero});
+  build.switch_to(leave);
+  const value last = build.get(other);
+  build.ret({last});
+  EXPECT_STREQ(wrong(build), "fine");
+  EXPECT_EQ(count(opcode::load, loop) + count(opcode::store, loop), 0U);
+  EXPECT_EQ(count(opcode::load, block{0}), 2U);
+  EXPECT_EQ(count(opcode::load, leave), 1U); // only there
+  EXPECT_EQ(count(opcode::store, leave), 1U);
+  EXPECT_EQ(count(opcode::store, done), 1U);
+  EXPECT_EQ(count(opcode::store), 2U);
+  EXPECT_EQ(parameters_of(loop), 2U);
+}
+
+TEST_F(IrHomes, CallsSeeThem) {
+  const symbol reads = external("reads", 1, 0);
+  const symbol writes = external("writes", 0, 1);
+  const symbol neither = external("neither", 2, 2);
+  builder build(m, self);
+  const variable a = build.declare_home(type::i32, {own, build.parameter(0), 0, {}});
+  const variable b = build.declare_home(type::i32, {own, build.parameter(0), 4, {}});
+  const value first = build.parameter(1);
+  build.set(a, first);
+  build.call(neither, {build.parameter(0)});
+  EXPECT_TRUE(build.get(a) != value{});
+  build.call(reads, {build.parameter(0)}); // `a` is stored
+  build.call(reads, {build.parameter(0)}); // and is still known
+  const value known = build.get(a);
+  build.set(b, known);
+  build.call(writes, {build.parameter(0)}); // `b` is stored
+  build.call(writes, {build.parameter(0)});
+  const value again = build.get(a); // loaded once; nothing needs `b`
+  const value twice = build.get(a);
+  const value sum = build.integer(int_op::add, again, twice);
+  build.ret({sum});
+  EXPECT_STREQ(wrong(build), "fine");
+  EXPECT_EQ(count(opcode::store), 2U);
+  EXPECT_EQ(count(opcode::load), 1U);
+}
+
+// `finish` puts the instructions of a block in order; the values of all have to follow.
+TEST_F(IrHomes, SlowBlockSetsOne) {
+  builder build(m, self);
+  const types word{type::i32};
+  const variable a = build.declare_home(type::i32, {own, build.parameter(0), 0, {}});
+  const block slow = build.add_block(block_kind::slow, {}, word);
+  const value one = build.constant(type::i32, 1);
+  const value five = build.constant(type::i32, 5);
+  build.set(a, five);
+  const value goes_on = build.icmp(int_cond::ne, build.parameter(1), one);
+  const value got = build.detour(goes_on, one, slow, {});
+  const value now = build.get(a);
+  const value sum = build.integer(int_op::add, now, got);
+  build.ret({sum});
+  build.switch_to(slow);
+  const value before = build.get(a);
+  const value after = build.integer(int_op::mul, before, five);
+  build.set(a, after);
+  build.resume({before});
+  EXPECT_STREQ(wrong(build), "fine");
+  std::uint32_t memory = 0;
+  const std::uint64_t at = microjit_test::address(&memory);
+  EXPECT_EQ(result_of(m, {at, 0}), 6U);
+  EXPECT_EQ(memory, 5U);
+  EXPECT_EQ(result_of(m, {at, 1}), 30U);
+  EXPECT_EQ(memory, 25U);
+}
+
+// All that ends a function leaves the memory as it has to be.
+TEST_F(IrHomes, StoredBeforeTheEnd) {
+  const types parameters{type::ptr, type::i32};
+  const types word{type::i32};
+  const symbol reads = m.try_add_function("reads", parameters, word).value();
+  {
+    builder build(m, reads);
+    const value loaded = build.load(type::i32, {own, build.parameter(0), 0, {}});
+    build.ret({loaded});
+    ASSERT_STREQ(wrong(build), "fine");
+  }
+  builder build(m, self);
+  const variable a = build.declare_home(type::i32, {own, build.parameter(0), 0, {}});
+  const block calls = build.add_block();
+  const block traps = build.add_block();
+  const value zero = build.constant(type::i32, 0);
+  const value seven = build.constant(type::i32, 7);
+  build.set(a, seven);
+  const value chosen = build.icmp(int_cond::eq, build.parameter(1), zero);
+  build.br_if(chosen, calls, {}, traps, {});
+  build.switch_to(calls);
+  build.tail_call(reads, {build.parameter(0), zero});
+  build.switch_to(traps);
+  build.trap();
+  EXPECT_STREQ(wrong(build), "fine");
+  std::uint32_t memory = 0;
+  const std::uint64_t at = microjit_test::address(&memory);
+  EXPECT_EQ(result_of(m, {at, 0}), 7U);
+  EXPECT_EQ(memory, 7U);
+  memory = 0;
+  auto engine = [](symbol, reloco::span<const std::uint64_t>, reloco::span<std::uint64_t>) {};
+  interpreter machine(m, engine, reloco::default_allocator());
+  const numbers arguments{at, 1};
+  numbers results(1);
+  EXPECT_EQ(machine.try_call(self, arguments, results, 1000).value(), outcome::trapped);
+  EXPECT_EQ(memory, 7U);
+}
+
+TEST_F(IrHomes, KeepTheirByteOrder) {
+  builder build(m, self);
+  const variable a = build.declare_home(type::i32, {own, build.parameter(0), 0, attribute::big});
+  const value before = build.get(a);
+  build.set(a, build.parameter(1));
+  build.ret({before});
+  EXPECT_STREQ(wrong(build), "fine");
+  std::vector<unsigned char> memory{1, 2, 3, 4};
+  EXPECT_EQ(result_of(m, {microjit_test::address(memory.data()), 0x0a0b0c0d}), 0x01020304U);
+  EXPECT_EQ(memory, (std::vector<unsigned char>{10, 11, 12, 13}));
+}
+
+TEST_F(IrHomes, ReadBeforeAnythingIsSet) {
+  builder build(m, self);
+  const variable a = build.declare_home(type::i32, {own, build.parameter(0), 0, {}});
+  const variable b = build.declare_home(type::i32, {own, build.parameter(0), 4, {}});
+  // The two change places, all before the first instruction.
+  const value was_a = build.get(a);
+  const value was_b = build.get(b);
+  build.set(a, was_b);
+  build.set(b, was_a);
+  const value now = build.get(b);
+  build.ret({now});
+  EXPECT_STREQ(wrong(build), "fine");
+  std::vector<std::uint32_t> memory{3, 4};
+  EXPECT_EQ(result_of(m, {microjit_test::address(memory.data()), 0}), 3U);
+  EXPECT_EQ(memory, (std::vector<std::uint32_t>{4, 3}));
+}
+
+TEST_F(IrHomes, RefusesMistakes) {
+  const region shared = m.try_add_region("shared").value();
+  auto refuses = [&](const char *message, auto fill) {
+    const std::string name = "g" + std::to_string(m.functions().size());
+    const types two{type::ptr, type::ptr};
+    const symbol other = m.try_add_function(name, two, {}).value();
+    builder build(m, other);
+    const address fine{own, build.parameter(0), 16, {}};
+    fill(build, fine);
+    EXPECT_STREQ(wrong(build), message);
+  };
+  const auto declare = [](builder &b, type t, const address &at) { static_cast<void>(b.declare_home(t, at)); };
+  refuses("a home needs a private region of this module", [&](builder &b, address at) {
+    at.where = shared;
+    declare(b, type::i32, at);
+  });
+  refuses("a home needs a private region of this module", [&](builder &b, address at) {
+    at.where = region{9};
+    declare(b, type::i32, at);
+  });
+  refuses("i1 cannot be loaded or stored", [&](builder &b, const address &at) { declare(b, type::i1, at); });
+  refuses("the type is not in the module's profile", [&](builder &b, const address &at) { declare(b, type::f64, at); });
+  refuses("a home is not volatile", [&](builder &b, address at) {
+    at.flags = attribute::volatile_;
+    declare(b, type::i32, at);
+  });
+  refuses("an access has one byte order", [&](builder &b, address at) {
+    at.flags = attribute::little | attribute::big;
+    declare(b, type::i32, at);
+  });
+  refuses("the base of a home is a pointer", [&](builder &b, address at) {
+    at.base = b.constant(type::i64, 0);
+    declare(b, type::i32, at);
+  });
+  refuses("the base of a home is a pointer", [&](builder &b, address at) {
+    at.base = value{};
+    declare(b, type::i32, at);
+  });
+  refuses("the base of a home is an argument of the function or a constant", [&](builder &b, address at) {
+    const value eight = b.constant(type::i32, 8);
+    at.base = b.ptradd(at.base, eight);
+    declare(b, type::i32, at);
+  });
+  const char *RELOCO_STATIC_STR overlap = "two homes overlap, or are in one region with different bases";
+  refuses(overlap, [&](builder &b, address at) {
+    declare(b, type::i32, at);
+    at.offset += 3;
+    declare(b, type::i8, at);
+  });
+  refuses(overlap, [&](builder &b, address at) {
+    declare(b, type::i32, at);
+    at.offset += 400;
+    at.base = b.parameter(1);
+    declare(b, type::i32, at);
+  });
+  refuses("too many variables with a home", [&](builder &b, address at) {
+    for (std::uint32_t i = 0; i < 257; ++i) {
+      at.offset += 8;
+      declare(b, type::i64, at);
+    }
+  });
+}
+
+// As many homes as there can be, of which each call may change all.
+TEST_F(IrHomes, LongFunction) {
+  const symbol any = external("any", 1, 1);
+  builder build(m, self);
+  std::vector<variable> all;
+  for (std::int32_t i = 0; i < 256; ++i) {
+    const variable v = build.declare_home(type::i32, {own, build.parameter(0), 4 * i, {}});
+    all.push_back(v);
+  }
+  for (std::uint32_t i = 0; i < 20000; ++i) {
+    const value before = build.get(all.at(i * 7U % 256U));
+    build.set(all.at(i % 256U), before);
+    if (i % 100U == 0U) {
+      build.call(any, {build.parameter(0)});
+    }
+    if (i % 25U == 0U) {
+      const block next = build.add_block();
+      build.br(next);
+      build.switch_to(next);
+    }
+  }
+  build.ret({build.parameter(1)});
+  EXPECT_STREQ(wrong(build), "fine");
+}
+
 TEST_F(IrVariables, RefusesMistakes) {
   const auto refuses = [](const char *message, auto fill) {
     module own = empty();
@@ -436,6 +713,31 @@ TEST_F(IrVariables, MemoryRunsOut) {
   EXPECT_GT(done, 50U);
 }
 
+/// What the interpreter makes of `f`, and what is in the memory then.
+microjit_test::state result_with_memory(const module &m, const numbers &arguments, const microjit_test::memory &start) {
+  microjit_test::memory bytes = start;
+  numbers results(1);
+  numbers all{microjit_test::address(bytes.data())};
+  for (const std::uint64_t a : arguments) {
+    all.push_back(a);
+  }
+  auto engine = [&](symbol callee, reloco::span<const std::uint64_t> given, reloco::span<std::uint64_t> gives) {
+    if (callee == m.find("peek").value()) {
+      gives[0] = microjit_test::peek(bytes.data());
+    } else if (callee == m.find("look").value()) {
+      gives[0] = microjit_test::look(bytes.data());
+    } else {
+      gives[0] = microjit_test::touch(bytes.data(), static_cast<std::uint32_t>(given[1])) ? 1U : 0U;
+    }
+  };
+  {
+    interpreter machine(m, engine, reloco::default_allocator());
+    const auto end = machine.try_call(m.find("f").value(), all, results, 1000000);
+    EXPECT_TRUE(end.has_value() && end.value() == outcome::returned);
+  }
+  return microjit_test::state{results, bytes};
+}
+
 TEST_F(IrVariables, RandomPrograms) {
   const microjit_test::seeds chosen = microjit_test::seeds_to_test(1500);
   std::uint32_t parameters = 0;
@@ -453,11 +755,15 @@ TEST_F(IrVariables, RandomPrograms) {
       parameters += b.shape.parameter_count;
     }
     std::mt19937_64 random(seed);
+    microjit_test::random_inputs inputs(seed);
     for (int round = 0; round < 6; ++round) {
+      inputs.next();
       const numbers arguments{random(), random() % 8U, random() % 3U};
-      const std::uint64_t expected = program.run(arguments);
-      EXPECT_EQ(result_of(plain, arguments), expected);
-      EXPECT_EQ(result_of(better, arguments), expected) << "optimized";
+      microjit_test::memory bytes = inputs.bytes();
+      const std::uint64_t result = program.run(arguments, bytes);
+      const microjit_test::state expected{{result}, bytes};
+      EXPECT_EQ(result_with_memory(plain, arguments, inputs.bytes()), expected);
+      EXPECT_EQ(result_with_memory(better, arguments, inputs.bytes()), expected) << "optimized";
       ASSERT_FALSE(::testing::Test::HasFailure()) << "seed " << seed << ", round " << round;
     }
   }
