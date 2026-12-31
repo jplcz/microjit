@@ -13,4 +13,6 @@
   region, and removes dead code, stores, branches and block parameters. It moves what does not change out of loops, and
   keeps cells of regions that are declared `private` in values while a loop runs.
 - `codegen/x86_64.hpp`: the code generator for x86-64, with the register allocation in `codegen/allocation.hpp`.
+- `codegen/selection.hpp`: finds the operations that the instruction using them can do as well, for any target. On
+  x86-64, addresses with a shifted index, shifted sums, and comparisons, also with memory.
 - `codegen/placement.hpp`: puts generated code into executable memory, through an OS backend.

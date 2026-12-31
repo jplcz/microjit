@@ -758,9 +758,16 @@ instruction after the other, each with its loads and stores of guest registers, 
 registers. They are stored on the ways out, and at the start of slow blocks and of the exit blocks of guards, which are
 copied for that. A call in the loop that may use the region prevents this, so externals should declare their effects.
 
-Done so far: the IR with its builder, verifier, printer, parser and reference interpreter; the x86-64 generator and a
-Linux backend; the optimizer. The proposed order of the rest: Thumb-2 for Cortex-M, with a backend for memory without an
-MMU; then AArch64, RISC-V and the other 32-bit targets.
+**Code generators** know their target, but do not change the IR. Before registers are assigned, an analysis that they
+share (`codegen/selection.hpp`) marks the operations that the instruction using them can do as well. These get no code
+and no register. A target describes what its instructions can do; on x86-64 that is `base + index * 8 + offset` in
+loads and stores, sums with a shifted operand, comparing for whatever has a condition, and comparing with memory. So a
+frontend should write addresses as `shl` by a constant and `ptradd` in the block of the access, and comparisons in the
+block of the branch. A load is only done later if nothing in between may write to memory.
+
+Done so far: the IR with its builder, verifier, printer, parser and reference interpreter; the x86-64 generator with
+its instruction selection, and a Linux backend; the optimizer. The proposed order of the rest: Thumb-2 for Cortex-M,
+with a backend for memory without an MMU; then AArch64, RISC-V and the other 32-bit targets.
 
 ## 14. Decisions
 

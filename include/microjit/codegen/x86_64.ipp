@@ -30,6 +30,17 @@ inline constexpr register_file homes{
     bit(reg::rsi) | bit(reg::rdi) | bit(reg::r8) | bit(reg::r9) | bit(reg::r10) | bit(reg::r11),
     bit(reg::rbx) | bit(reg::rbp) | bit(reg::r12) | bit(reg::r13) | bit(reg::r14) | bit(reg::r15)};
 
+/** @brief What `[base + index * 8 + offset]`, `lea`, and `cmp` can do. */
+[[nodiscard]] constexpr selection_rules what_instructions_do() noexcept {
+  selection_rules rules;
+  rules.free_zext = true;
+  rules.indexed_access = true;
+  rules.most_shift = 3;
+  rules.compare_and_use = true;
+  rules.compare_memory = true;
+  return rules;
+}
+
 inline constexpr reloco::array<reg, 6> argument_registers{{reg::rdi, reg::rsi, reg::rdx, reg::rcx, reg::r8, reg::r9}};
 inline constexpr reloco::array<reg, 8> result_registers{
     {reg::rax, reg::rdx, reg::rcx, reg::rsi, reg::rdi, reg::r8, reg::r9, reg::r10}};
@@ -118,12 +129,16 @@ public:
                      const ir::function &f RELOCO_LIFETIMEBOUND,
                      reloco::span<const label> functions RELOCO_LIFETIMEBOUND, const x86_64_options &options,
                      machine_code &out RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept
-      : e_(e), m_(m), f_(f), functions_(functions), options_(options), out_(out), homes_(alloc), blocks_(alloc),
-        moves_(alloc), stubs_(alloc), sites_(alloc), first_site_(alloc) {}
+      : e_(e), m_(m), f_(f), functions_(functions), options_(options), out_(out), chosen_(alloc), homes_(alloc),
+        blocks_(alloc), moves_(alloc), stubs_(alloc), sites_(alloc), first_site_(alloc) {}
 
   [[nodiscard]] reloco::expected<void, ir::problem> try_generate() noexcept {
-    const auto computed = homes_.try_compute(f_, homes);
-    check(computed);
+    const auto selected = chosen_.try_compute(f_, what_instructions_do());
+    check(selected);
+    if (!failed_) {
+      const auto computed = homes_.try_compute(f_, chosen_, homes);
+      check(computed);
+    }
     if (!failed_) {
       lay_out_frame();
     }
@@ -266,7 +281,11 @@ private:
 
   // --- Values ---
 
+  /** @brief Where @p v is. If it is absorbed, it must be a `zext`, which is where its operand is. */
   [[nodiscard]] place home(std::uint32_t v) const noexcept {
+    for (auto inner = chosen_.absorbed(f_, v); inner; inner = chosen_.absorbed(f_, v)) {
+      v = word(inner.value(), 0);
+    }
     const ir::value_info &info = f_.values()[v];
     if (info.kind == ir::value_kind::constant) {
       return place{place::kind::constant, reg::rax, 0, f_.constants()[info.definition]};
@@ -332,6 +351,41 @@ private:
       const reg r = in_some_register(p, other);
       e_.alu(op, w, x, r);
     }
+  }
+
+  /** @brief The address @p offset after the pointer @p v. What is not in a register is loaded into @p a and @p b. */
+  [[nodiscard]] memory address(std::uint32_t v, std::int32_t offset, reg a, reg b) noexcept {
+    memory at;
+    at.offset = offset;
+    const reloco::optional<ir::instruction> sum = chosen_.absorbed(f_, v);
+    if (!sum) {
+      at.base = in_some_register(home(v), a);
+      return at;
+    }
+    at.base = in_some_register(home(word(sum.value(), 0)), a);
+    add_index(at, word(sum.value(), 1), b);
+    return at;
+  }
+
+  /** @brief The index @p v, which may be shifted. */
+  void add_index(memory &at, std::uint32_t v, reg other) noexcept {
+    const reloco::optional<ir::instruction> shifted = chosen_.absorbed(f_, v);
+    if (shifted && shifted.value().op == opcode::integer) {
+      at.shift = static_cast<std::uint8_t>(home(word(shifted.value(), 1)).bits);
+      v = word(shifted.value(), 0);
+    }
+    at.index = in_some_register(home(v), other);
+  }
+
+  /** @brief The operand @p i of @p in is absorbed, and made by @p op. */
+  [[nodiscard]] bool takes(const ir::instruction &in, std::size_t i, opcode op) const noexcept {
+    const reloco::optional<ir::instruction> inner = chosen_.absorbed(f_, word(in, i));
+    return inner && inner.value().op == op;
+  }
+  /** @brief Where the absorbed load that is the operand @p i of @p in loads from. May change rcx and rdx. */
+  [[nodiscard]] memory loaded_from(const ir::instruction &in, std::size_t i) noexcept {
+    const ir::instruction load = f_.instructions()[f_.values()[word(in, i)].definition];
+    return address(word(load, 2), low32(word(load, 1)), reg::rcx, reg::rdx);
   }
 
   void clear_above(width w, reg x) noexcept {
@@ -516,7 +570,42 @@ private:
     copy(result(in), in_register(reg::rax));
   }
 
+  /** @brief A sum whose operand @p i is shifted. */
+  void add_shifted(const ir::instruction &in, std::size_t i) noexcept {
+    const place to = result(in);
+    memory at;
+    at.base = in_some_register(operand(in, 1U - i), reg::rax);
+    add_index(at, word(in, i), reg::rcx);
+    const reg x = to.where == place::kind::reg ? to.in : reg::rax;
+    e_.load_address(width_of(in.of), x, at);
+    copy(to, in_register(x));
+  }
+
+  /** @brief `a + b` in one instruction, if neither is in the register for the result. */
+  [[nodiscard]] bool add_apart(const place &to, const place &a, const place &b, width w) noexcept {
+    const bool short_enough = b.where == place::kind::constant && (w == width::w32 || fits32(b.bits));
+    if (is_small(w) || to.where != place::kind::reg || a.where != place::kind::reg || to.same(a) || to.same(b) ||
+        (b.where != place::kind::reg && !short_enough)) {
+      return false;
+    }
+    memory at;
+    at.base = a.in;
+    if (short_enough) {
+      at.offset = low32(b.bits);
+    } else {
+      at.index = b.in;
+    }
+    e_.load_address(w, to.in, at);
+    return true;
+  }
+
   void two_operands(const ir::instruction &in, alu_op op, bool commutes) noexcept {
+    for (const std::size_t i : {std::size_t{1}, std::size_t{0}}) {
+      if (takes(in, i, opcode::integer)) {
+        add_shifted(in, i);
+        return;
+      }
+    }
     place a = operand(in, 0);
     place b = operand(in, 1);
     const place to = result(in);
@@ -524,6 +613,9 @@ private:
       std::swap(a, b);
     }
     const width w = width_of(in.of);
+    if (op == alu_op::add && add_apart(to, a, b, w)) {
+      return;
+    }
     const reg x = work_register(to, b);
     copy(x, a);
     alu(op, wide(w), x, b, reg::rcx);
@@ -852,8 +944,11 @@ private:
     return cond::equal;
   }
 
-  /** @brief Compares; what is returned holds if the `icmp` does. May change rax and rcx. */
+  /** @brief Compares; what is returned holds if the `icmp` does. May change rax, rcx and rdx. */
   [[nodiscard]] cond compare(const ir::instruction &in) noexcept {
+    if (takes(in, 0, opcode::load) || takes(in, 1, opcode::load)) {
+      return compare_memory(in);
+    }
     place a = operand(in, 0);
     place b = operand(in, 1);
     auto c = static_cast<ir::int_cond>(in.sub);
@@ -873,12 +968,28 @@ private:
     return condition_of(c);
   }
 
-  /** @brief Tests the `i1` @p v; what is returned holds if it is true. May change rax and rcx. */
+  [[nodiscard]] cond compare_memory(const ir::instruction &in) noexcept {
+    const width w = width_of(in.of);
+    const std::size_t i = takes(in, 0, opcode::load) ? 0U : 1U;
+    const memory at = loaded_from(in, i);
+    const place other = operand(in, 1U - i);
+    if (i == 0U && other.where == place::kind::constant && (w != width::w64 || fits32(other.bits))) {
+      e_.alu(alu_op::cmp, w, at, low32(other.bits));
+    } else {
+      const reg x = in_some_register(other, reg::rax);
+      if (i == 0U) {
+        e_.alu(alu_op::cmp, w, at, x);
+      } else {
+        e_.alu(alu_op::cmp, w, x, at);
+      }
+    }
+    return condition_of(static_cast<ir::int_cond>(in.sub));
+  }
+
+  /** @brief Tests the `i1` @p v; what is returned holds if it is true. May change rax, rcx and rdx. */
   [[nodiscard]] cond condition(std::uint32_t v) noexcept {
-    if (delayed_ != none) {
-      const ir::instruction in = f_.instructions()[delayed_];
-      delayed_ = none;
-      return compare(in);
+    if (const reloco::optional<ir::instruction> by = chosen_.absorbed(f_, v); by && by.value().op == opcode::icmp) {
+      return compare(by.value());
     }
     const place p = home(v);
     if (p.where == place::kind::stack) {
@@ -890,35 +1001,7 @@ private:
     return cond::not_equal;
   }
 
-  /** @brief The place of the condition among the operands of @p in; empty if it has none. */
-  [[nodiscard]] static reloco::optional<std::size_t> condition_operand(const ir::instruction &in) noexcept {
-    switch (in.op) {
-    case opcode::select:
-    case opcode::detour:
-    case opcode::guard:
-    case opcode::br_if:
-      return std::size_t{0};
-    case opcode::load:
-    case opcode::store:
-      if (in.flags.contains(ir::attribute::has_slow)) {
-        return std::size_t{in.op == opcode::load ? 3U : 4U};
-      }
-      return reloco::nullopt;
-    default:
-      return reloco::nullopt;
-    }
-  }
-
   void comparison(const ir::instruction &in) noexcept {
-    // If only the next instruction needs it, and as its condition, that compares by itself.
-    if (homes_.uses(ir::value{in.first_result}) == 1U && in.next != none) {
-      const ir::instruction &user = f_.instructions()[in.next];
-      const reloco::optional<std::size_t> at = condition_operand(user);
-      if (at && word(user, at.value()) == in.first_result) {
-        delayed_ = at_;
-        return;
-      }
-    }
     const cond c = compare(in);
     e_.set_if(c, reg::rax);
     e_.zero_extend(width::w8, reg::rax, reg::rax);
@@ -971,6 +1054,15 @@ private:
 
   void pointer(const ir::instruction &in) noexcept {
     const place to = result(in);
+    if (takes(in, 1, opcode::integer)) {
+      memory at;
+      at.base = in_some_register(operand(in, 0), reg::rax);
+      add_index(at, word(in, 1), reg::rcx);
+      const reg sum = to.where == place::kind::reg ? to.in : reg::rax;
+      e_.load_address(width::w64, sum, at);
+      copy(to, in_register(sum));
+      return;
+    }
     place by = operand(in, 1);
     if (in.op == opcode::ptradd_s && by.where == place::kind::constant) {
       by.bits = ir::eval_sext(in.of, type::i64, by.bits);
@@ -978,6 +1070,9 @@ private:
       copy(reg::rcx, by);
       extend_sign(in.of, reg::rcx);
       by = in_register(reg::rcx);
+    }
+    if (add_apart(to, operand(in, 0), by, width::w64)) {
+      return;
     }
     const reg x = work_register(to, by);
     copy(x, operand(in, 0));
@@ -998,9 +1093,7 @@ private:
     }
     const width w = width_of(in.of);
     const bool swaps = in.flags.contains(ir::attribute::big) && w != width::w8;
-    memory where;
-    where.base = in_some_register(operand(in, pointer_at), reg::rax);
-    where.offset = low32(word(in, 1));
+    const memory where = address(word(in, pointer_at), low32(word(in, 1)), reg::rax, reg::rcx);
     if (stores) {
       store(w, where, operand(in, 2), swaps);
     } else {
@@ -1336,7 +1429,9 @@ private:
       }
       for (at_ = info.first; at_ != none && !failed_; at_ = f_.instructions()[at_].next) {
         const ir::instruction in = f_.instructions()[at_];
-        instruction(in);
+        if (!chosen_.is_absorbed(at_)) {
+          instruction(in);
+        }
       }
     }
     emit_stubs();
@@ -1348,6 +1443,7 @@ private:
   reloco::span<const label> functions_;
   x86_64_options options_;
   machine_code &out_;
+  selection chosen_;
   allocation homes_;
   reloco::vector<label> blocks_;
   reloco::vector<move> moves_;
@@ -1363,7 +1459,6 @@ private:
   std::uint32_t block_ = none; ///< Being generated.
   std::uint32_t at_ = none;    ///< The instruction being generated.
   std::uint32_t next_block_ = none;
-  std::uint32_t delayed_ = none; ///< An `icmp` that the current instruction has to do itself.
   bool failed_ = false;
   ir::problem problem_{};
 };

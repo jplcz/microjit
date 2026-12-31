@@ -124,6 +124,11 @@ private:
     const std::uint32_t at = below(static_cast<std::uint32_t>(types_.size()));
     return types_.at(at);
   }
+  /// i32 or i64.
+  std::string long_type() {
+    const std::uint32_t at = 3U + below(2);
+    return types_.at(at);
+  }
   std::string wider(const std::string &than) {
     const std::size_t at = index(than);
     const std::uint32_t more = below(static_cast<std::uint32_t>(types_.size() - at - 1U));
@@ -141,9 +146,18 @@ private:
   std::string pointer() {
     const std::string masked = fresh();
     const std::string at = fresh();
-    const bool forward = one_in(2);
-    if (forward) {
-      line(masked + " = and.i64 $i64, 0xe8");
+    const bool forward = !one_in(3);
+    if (forward && one_in(2)) {
+      // An index that is shifted, by what fits into an address or by more.
+      const std::uint32_t shift = below(5);
+      const std::string small = fresh();
+      const std::string mask = std::to_string(0xe8U >> shift);
+      line(small + " = and.i64 $i64, " + mask);
+      line(masked + " = shl.i64 " + small + ", " + std::to_string(shift));
+      line(at + " = ptradd %p, " + masked);
+    } else if (forward) {
+      const std::string index = long_type();
+      line(masked + " = and." + index + " $" + index + ", 0xe8");
       line(at + " = ptradd %p, " + masked);
     } else {
       line(masked + " = or.i8 $i8, 0x80"); // -128 to -1, from the middle on
@@ -268,6 +282,16 @@ private:
       const std::string callee = any(later);
       return define("i64", "i64", "call " + callee + arguments);
     }
+    case 14:
+      return operate_on_memory(memory, may_enter_slow);
+    case 15: {
+      const std::string shifted = fresh();
+      const std::string type = one_in(4) ? memory : long_type();
+      const std::string amount = std::to_string(below(5));
+      line(shifted + " = shl." + type + " $" + type + ", " + amount);
+      const std::string other = use(type);
+      return define(type, "add." + type + " " + (first ? shifted + ", " + other : other + ", " + shifted));
+    }
     case 19:
       return define(memory, "detour." + memory + " $i1, " + stored + ", ^slow_" + memory + "($i64, $i32)");
     default: {
@@ -292,6 +316,40 @@ private:
     default:
       return line("store." + memory + stored + ", when $i1, else ^slow_store($i8)");
     }
+  }
+
+  /// A load that only the operation after it uses, which can then have an operand in memory, unless that changes.
+  void operate_on_memory(const std::string &type, bool may_guard) {
+    const std::vector<std::string> some{"add", "sub", "and", "or", "xor", "icmp.eq", "icmp.ult", "icmp.sge"};
+    const std::vector<std::string> places{"256", "260", "264", "272"};
+    const std::string loaded = fresh();
+    const std::string op = any(some);
+    const std::string place = any(places);
+    if (one_in(2)) {
+      line(loaded + " = load." + type + " @ctx, %p + " + place);
+    } else {
+      const std::string at = pointer();
+      line(loaded + " = load." + type + " @m, " + at);
+    }
+    if (one_in(3)) {
+      line("store." + type + " @ctx, $" + type + ", %p + " + place);
+    } else if (may_guard && one_in(3)) {
+      guard();
+    } else if (one_in(4)) {
+      external();
+    }
+    const std::string other = use(type);
+    const bool first = one_in(2);
+    const std::string what = op + "." + type + " " + (first ? loaded + ", " + other : other + ", " + loaded);
+    if (op.size() < 4U) {
+      return define(type, what);
+    }
+    const std::string holds = fresh();
+    line(holds + " = " + what);
+    if (one_in(3)) {
+      line("store." + type + " @ctx, $" + type + ", %p + " + place);
+    }
+    define(type, "select." + type + " " + holds + ", $" + type + ", $" + type);
   }
 
   void external() {

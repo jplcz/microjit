@@ -25,7 +25,6 @@ MICROJIT_API void allocation::use(std::uint32_t v, std::uint32_t at, std::uint32
   lifetime &l = values_[v];
   l.end = at;
   l.last_block = block;
-  ++l.uses;
 }
 
 MICROJIT_API void allocation::define(std::uint32_t v, std::uint32_t at) noexcept {
@@ -34,7 +33,8 @@ MICROJIT_API void allocation::define(std::uint32_t v, std::uint32_t at) noexcept
 }
 
 /** @brief Finds the first definition and the last use of each value, the calls, and the ends of the loops. */
-MICROJIT_API reloco::result<void> allocation::try_measure(const ir::function &f, register_file regs) noexcept {
+MICROJIT_API reloco::result<void> allocation::try_measure(const ir::function &f, const selection &chosen,
+                                                          register_file regs) noexcept {
   RELOCO_RETURN_IF_ERROR(values_.try_resize(f.values().size(), lifetime{}));
   RELOCO_RETURN_IF_ERROR(changed_.try_resize(f.blocks().size(), 0U));
   RELOCO_RETURN_IF_ERROR(farthest_.try_resize(std::size_t{2} * order_.size(), 0U));
@@ -56,11 +56,14 @@ MICROJIT_API reloco::result<void> allocation::try_measure(const ir::function &f,
     ++number;
     for (std::uint32_t at = info.first; at != none; at = f.instructions()[at].next, ++number) {
       const ir::instruction &in = f.instructions()[at];
+      if (chosen.is_absorbed(at)) {
+        continue;
+      }
       if (in.op == ir::opcode::call) {
         RELOCO_RETURN_IF_ERROR(calls_.try_push_back(2U * number));
         changed_[b] |= regs.lost;
       }
-      ir::visit_operands(f, in, [&](ir::value v) { use(v.index, 2U * number, i); }, [](ir::block, std::uint32_t) {});
+      chosen.visit_read(f, in, [&](ir::value v) { use(v.index, 2U * number, i); });
       ir::visit_operands(
           f, in, [](ir::value) {},
           [&](ir::block to, std::uint32_t) {
@@ -234,7 +237,8 @@ MICROJIT_API reloco::result<void> allocation::try_place(std::uint32_t v, registe
   return {};
 }
 
-MICROJIT_API reloco::result<void> allocation::try_assign(const ir::function &f, register_file regs) noexcept {
+MICROJIT_API reloco::result<void> allocation::try_assign(const ir::function &f, const selection &chosen,
+                                                         register_file regs) noexcept {
   RELOCO_RETURN_IF_ERROR(next_expiring_.try_resize(values_.size(), none));
   std::uint32_t number = 0;
   for (std::uint32_t i = 0; i < order_.size(); ++i) {
@@ -253,6 +257,9 @@ MICROJIT_API reloco::result<void> allocation::try_assign(const ir::function &f, 
     for (std::uint32_t at = info.first; at != none; at = f.instructions()[at].next, ++number) {
       RELOCO_RETURN_IF_ERROR(try_release_slots(number - 1U));
       const ir::instruction &in = f.instructions()[at];
+      if (chosen.is_absorbed(at)) {
+        continue;
+      }
       std::uint32_t wanted = none; // the register of the first operand, which saves a move if it is free now
       auto on_value = [&](ir::value v) {
         const lifetime &l = values_[v.index];
@@ -261,7 +268,7 @@ MICROJIT_API reloco::result<void> allocation::try_assign(const ir::function &f, 
         }
       };
       if (in.result_count > 0U && in.op != ir::opcode::call) {
-        ir::visit_operands(f, in, on_value, [](ir::block, std::uint32_t) {});
+        chosen.visit_read(f, in, on_value);
       }
       for (std::uint32_t k = 0; k < in.result_count; ++k) {
         RELOCO_RETURN_IF_ERROR(try_place(in.first_result + k, regs, wanted));
@@ -271,11 +278,12 @@ MICROJIT_API reloco::result<void> allocation::try_assign(const ir::function &f, 
   return {};
 }
 
-MICROJIT_API reloco::result<void> allocation::try_compute(const ir::function &f, register_file regs) noexcept {
+MICROJIT_API reloco::result<void> allocation::try_compute(const ir::function &f, const selection &chosen,
+                                                          register_file regs) noexcept {
   RELOCO_RETURN_IF_ERROR(try_put_in_order(f));
-  RELOCO_RETURN_IF_ERROR(try_measure(f, regs));
+  RELOCO_RETURN_IF_ERROR(try_measure(f, chosen, regs));
   RELOCO_RETURN_IF_ERROR(try_widen(f));
-  RELOCO_RETURN_IF_ERROR(try_assign(f, regs));
+  RELOCO_RETURN_IF_ERROR(try_assign(f, chosen, regs));
   for (std::uint32_t v = 0; v < values_.size(); ++v) {
     const ir::value_info &info = f.values()[v];
     if (values_[v].home.where == location::kind::reg) {

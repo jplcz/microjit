@@ -16,6 +16,7 @@
  * care.
  */
 
+#include <microjit/codegen/selection.hpp>
 #include <microjit/detail/compat.hpp>
 #include <microjit/ir/module.hpp>
 #include <microjit/ir/verifier.hpp>
@@ -42,7 +43,7 @@ struct register_file {
 /** @brief The home of a value. */
 struct location {
   enum class kind : std::uint8_t { none, reg, slot };
-  kind where = kind::none; ///< `none` for constants.
+  kind where = kind::none; ///< `none` for constants, and what is absorbed.
   std::uint32_t index = 0; ///< Of the register or slot.
 };
 
@@ -53,14 +54,13 @@ public:
       : alloc_(alloc), order_(alloc), values_(alloc), changed_(alloc), calls_(alloc), farthest_(alloc),
         expiring_(alloc), next_expiring_(alloc), free_(alloc) {}
 
-  /** @brief Once. @p f must have passed `verify`. */
-  [[nodiscard]] MICROJIT_API reloco::result<void> try_compute(const ir::function &f, register_file regs) noexcept;
+  /** @brief Once. @p f must have passed `verify`. What is absorbed in @p chosen gets no home. */
+  [[nodiscard]] MICROJIT_API reloco::result<void> try_compute(const ir::function &f, const selection &chosen,
+                                                              register_file regs) noexcept;
 
   /** @brief All blocks, in the order to generate them: the entry first, slow blocks before exit blocks. */
   [[nodiscard]] reloco::span<const std::uint32_t> order() const noexcept RELOCO_LIFETIMEBOUND { return order_; }
   [[nodiscard]] location home(ir::value v) const noexcept { return values_[v.index].home; }
-  /** @brief How often @p v is an operand. */
-  [[nodiscard]] std::uint32_t uses(ir::value v) const noexcept { return values_[v.index].uses; }
   [[nodiscard]] std::uint32_t slots() const noexcept { return slots_; }
   /** @brief Every register that is the home of something. */
   [[nodiscard]] std::uint32_t used() const noexcept { return used_; }
@@ -75,7 +75,6 @@ private:
   struct lifetime {
     std::uint32_t start = none;
     std::uint32_t end = 0;
-    std::uint32_t uses = 0;
     std::uint32_t last_block = 0; ///< Of the last use, as a place in `order_`.
     location home{};
   };
@@ -89,10 +88,12 @@ private:
   };
 
   [[nodiscard]] MICROJIT_API reloco::result<void> try_put_in_order(const ir::function &f) noexcept;
-  [[nodiscard]] MICROJIT_API reloco::result<void> try_measure(const ir::function &f, register_file regs) noexcept;
+  [[nodiscard]] MICROJIT_API reloco::result<void> try_measure(const ir::function &f, const selection &chosen,
+                                                              register_file regs) noexcept;
   [[nodiscard]] MICROJIT_API reloco::result<void> try_widen(const ir::function &f) noexcept;
   MICROJIT_API void widen(std::uint32_t v, std::uint32_t home_block) noexcept;
-  [[nodiscard]] MICROJIT_API reloco::result<void> try_assign(const ir::function &f, register_file regs) noexcept;
+  [[nodiscard]] MICROJIT_API reloco::result<void> try_assign(const ir::function &f, const selection &chosen,
+                                                             register_file regs) noexcept;
   [[nodiscard]] MICROJIT_API reloco::result<void> try_place(std::uint32_t v, register_file regs,
                                                             std::uint32_t wanted) noexcept;
   [[nodiscard]] MICROJIT_API reloco::result<void> try_give_slot(std::uint32_t v) noexcept;

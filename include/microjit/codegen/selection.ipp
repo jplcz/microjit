@@ -1,0 +1,198 @@
+// SPDX-FileCopyrightText: 2026 Jarosław Pelczar
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+/** @file selection.ipp
+ * @brief Out-of-line bodies for `selection.hpp`, which includes this inside `namespace microjit::codegen`.
+ */
+
+MICROJIT_API reloco::optional<std::size_t> condition_operand(const ir::instruction &in) noexcept {
+  switch (in.op) {
+  case ir::opcode::select:
+  case ir::opcode::detour:
+  case ir::opcode::guard:
+  case ir::opcode::br_if:
+    return std::size_t{0};
+  case ir::opcode::load:
+  case ir::opcode::store:
+    if (in.flags.contains(ir::attribute::has_slow)) {
+      return std::size_t{in.op == ir::opcode::load ? 3U : 4U};
+    }
+    return reloco::nullopt;
+  default:
+    return reloco::nullopt;
+  }
+}
+
+MICROJIT_API reloco::result<void> selection::try_count(const ir::function &f) noexcept {
+  const std::size_t count = f.instructions().size();
+  RELOCO_RETURN_IF_ERROR(absorbed_.try_resize(count, false));
+  RELOCO_RETURN_IF_ERROR(user_.try_resize(count, none));
+  RELOCO_RETURN_IF_ERROR(writes_before_.try_resize(count, 0U));
+  RELOCO_RETURN_IF_ERROR(uses_.try_resize(f.values().size(), 0U));
+  RELOCO_RETURN_IF_ERROR(claims_.try_resize(f.values().size(), 0U));
+  for (const ir::block_info &b : f.blocks()) {
+    std::uint32_t writes = 0;
+    for (std::uint32_t i = b.first; i != none; i = f.instructions()[i].next) {
+      const ir::instruction in = f.instructions()[i];
+      writes_before_[i] = writes;
+      const bool may_write = in.op == ir::opcode::store || in.op == ir::opcode::call || in.op == ir::opcode::detour ||
+                             in.flags.contains(ir::attribute::has_slow);
+      writes += may_write ? 1U : 0U;
+      ir::visit_operands(f, in, [&](ir::value v) { ++uses_[v.index]; }, [](ir::block, std::uint32_t) {});
+    }
+  }
+  return {};
+}
+
+/** @brief The instruction that gives @p v, if it is a @p op in the block of @p user. */
+MICROJIT_API reloco::optional<ir::instruction> selection::made_near(const ir::function &f, std::uint32_t v,
+                                                                    std::uint32_t user, ir::opcode op) const noexcept {
+  const ir::value_info info = f.values()[v];
+  if (info.kind != ir::value_kind::result) {
+    return reloco::nullopt;
+  }
+  const ir::instruction in = f.instructions()[info.definition];
+  if (in.op != op || in.parent != f.instructions()[user].parent) {
+    return reloco::nullopt;
+  }
+  return in;
+}
+
+/** @brief @p user can do what gives @p v itself. */
+MICROJIT_API void selection::claim(const ir::function &f, std::uint32_t v, std::uint32_t user) noexcept {
+  ++claims_[v];
+  user_[f.values()[v].definition] = user;
+}
+
+/** @brief The instruction that does @p i, or `none` if there are several. */
+MICROJIT_API std::uint32_t selection::done_at(std::uint32_t i) const noexcept { return absorbed_[i] ? user_[i] : i; }
+
+/** @brief The address of the access @p i, if it is a pointer and an index. */
+MICROJIT_API void selection::claim_address(const ir::function &f, const selection_rules &rules,
+                                           std::uint32_t i) noexcept {
+  const ir::instruction in = f.instructions()[i];
+  const std::uint32_t pointer = f.operands(in)[in.op == ir::opcode::load ? 2U : 3U];
+  if (!rules.indexed_access) {
+    return;
+  }
+  for (const ir::opcode op : {ir::opcode::ptradd, ir::opcode::ptradd_s}) {
+    const reloco::optional<ir::instruction> sum = made_near(f, pointer, i, op);
+    if (!sum) {
+      continue;
+    }
+    const bool fits =
+        ir::integer_bits(sum.value().of) == rules.pointer_bits ||
+        (op == ir::opcode::ptradd && rules.free_zext && ir::integer_bits(sum.value().of) < rules.pointer_bits);
+    const std::uint32_t index = f.operands(sum.value())[1];
+    if (fits && f.values()[index].kind != ir::value_kind::constant) {
+      claim(f, pointer, i);
+    }
+  }
+}
+
+/** @brief The operand @p k of @p i, if it is shifted left by a small constant. */
+MICROJIT_API bool selection::claim_shifted(const ir::function &f, const selection_rules &rules, std::uint32_t i,
+                                           std::size_t k) noexcept {
+  const std::uint32_t v = f.operands(f.instructions()[i])[k];
+  const reloco::optional<ir::instruction> shifted = made_near(f, v, i, ir::opcode::integer);
+  if (!shifted || shifted.value().sub != static_cast<std::uint8_t>(ir::int_op::shl)) {
+    return false;
+  }
+  const ir::value_info amount = f.values()[f.operands(shifted.value())[1]];
+  if (amount.kind != ir::value_kind::constant || f.constants()[amount.definition] > rules.most_shift) {
+    return false;
+  }
+  claim(f, v, i);
+  return true;
+}
+
+/**
+ * @brief The operand @p k of @p i, if it is a load that nothing else uses, and can be done as late as @p i.
+ *
+ * With two users it would be loaded twice, and another thread may write in between. A load with a slow block counts as
+ * a write, so it is never done later.
+ */
+MICROJIT_API bool selection::claim_load(const ir::function &f, std::uint32_t i, std::size_t k) noexcept {
+  const std::uint32_t v = f.operands(f.instructions()[i])[k];
+  const reloco::optional<ir::instruction> load = made_near(f, v, i, ir::opcode::load);
+  const std::uint32_t at = done_at(i);
+  if (!load || at == none || uses_[v] != 1U ||
+      load.value().flags.intersects(ir::attribute::volatile_ | ir::attribute::big) ||
+      writes_before_[f.values()[v].definition] != writes_before_[at]) {
+    return false;
+  }
+  claim(f, v, i);
+  return true;
+}
+
+MICROJIT_API void selection::claim_operands(const ir::function &f, const selection_rules &rules,
+                                            std::uint32_t i) noexcept {
+  const ir::instruction in = f.instructions()[i];
+  if (in.op == ir::opcode::icmp) {
+    if (rules.compare_memory && !claim_load(f, i, 1)) {
+      static_cast<void>(claim_load(f, i, 0));
+    }
+    return;
+  }
+  const auto is_constant = [&](std::size_t k) {
+    return f.values()[f.operands(in)[k]].kind == ir::value_kind::constant;
+  };
+  // The sum of narrower ones would have to be cut off.
+  if (in.sub == static_cast<std::uint8_t>(ir::int_op::add) && ir::integer_bits(in.of) >= 32U && rules.most_shift > 0U &&
+      !is_constant(0) && !is_constant(1) && !claim_shifted(f, rules, i, 1)) {
+    static_cast<void>(claim_shifted(f, rules, i, 0));
+  }
+}
+
+/** @brief Whether @p i is absorbed, and what it could absorb. All that uses it has been decided. */
+MICROJIT_API void selection::decide(const ir::function &f, const selection_rules &rules, std::uint32_t i) noexcept {
+  const ir::instruction in = f.instructions()[i];
+  if (in.result_count == 1U && uses_[in.first_result] > 0U) {
+    absorbed_[i] = claims_[in.first_result] == uses_[in.first_result] || (in.op == ir::opcode::zext && rules.free_zext);
+  }
+  const std::uint32_t user = absorbed_[i] ? user_[i] : none;
+  user_[i] = user != none && uses_[in.first_result] == 1U ? done_at(user) : none;
+
+  const reloco::optional<std::size_t> condition = condition_operand(in);
+  if (condition && rules.compare_and_use) {
+    const std::uint32_t v = f.operands(in)[condition.value()];
+    if (made_near(f, v, i, ir::opcode::icmp)) {
+      claim(f, v, i);
+    }
+  }
+  switch (in.op) {
+  case ir::opcode::load:
+  case ir::opcode::store:
+    claim_address(f, rules, i);
+    return;
+  case ir::opcode::ptradd:
+  case ir::opcode::ptradd_s:
+    // A narrower one would lose the bits that are shifted out.
+    if (rules.most_shift > 0U && ir::integer_bits(in.of) == rules.pointer_bits) {
+      static_cast<void>(claim_shifted(f, rules, i, 1));
+    }
+    return;
+  case ir::opcode::integer:
+  case ir::opcode::icmp:
+    claim_operands(f, rules, i);
+    return;
+  default:
+    return;
+  }
+}
+
+MICROJIT_API reloco::result<void> selection::try_compute(const ir::function &f, const selection_rules &rules) noexcept {
+  RELOCO_RETURN_IF_ERROR(try_count(f));
+  for (const ir::block_info &b : f.blocks()) {
+    list_.clear();
+    for (std::uint32_t i = b.first; i != none; i = f.instructions()[i].next) {
+      RELOCO_RETURN_IF_ERROR(list_.try_push_back(i));
+    }
+    for (std::size_t n = list_.size(); n-- > 0U;) {
+      const std::uint32_t i = list_[n];
+      decide(f, rules, i);
+    }
+  }
+  return {};
+}

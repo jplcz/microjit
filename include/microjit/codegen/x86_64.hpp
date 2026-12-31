@@ -20,6 +20,7 @@
 #include <microjit/arch/x86_64/encoder.hpp>
 #include <microjit/codegen/allocation.hpp>
 #include <microjit/codegen/machine_code.hpp>
+#include <microjit/codegen/selection.hpp>
 #include <microjit/detail/compat.hpp>
 #include <microjit/ir/eval.hpp>
 #include <microjit/ir/module.hpp>
