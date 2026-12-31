@@ -1,0 +1,1249 @@
+// SPDX-FileCopyrightText: 2026 Jarosław Pelczar
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+/** @file riscv.ipp
+ * @brief Out-of-line bodies for `riscv.hpp`, which includes this inside `namespace microjit::codegen`.
+ *
+ * A register holds an `i32` extended with its sign, as the instructions for 32 bits leave it and the calling convention
+ * wants it, and a value of fewer bits extended with zeros. In both forms, comparing whole registers without a sign
+ * compares the values; for an `i32`, comparing with the sign does as well.
+ */
+
+namespace detail::rv {
+
+using arch::riscv::access;
+using arch::riscv::cond;
+using arch::riscv::distance;
+using arch::riscv::encoder;
+using arch::riscv::is_small;
+using arch::riscv::label;
+using arch::riscv::op;
+using arch::riscv::op_imm;
+using arch::riscv::reg;
+using arch::riscv::shift_op;
+using arch::riscv::unary_op;
+using arch::riscv::width;
+using ir::opcode;
+using ir::type;
+
+// These are never the home of a value: every instruction may use them. Moves only use the first two.
+inline constexpr reg work = reg::t6;
+inline constexpr reg work_2 = reg::t5;
+inline constexpr reg work_3 = reg::t4;
+inline constexpr reg work_4 = reg::t3;
+inline constexpr reg far_base = reg::t2; ///< Only for reaching what is far from sp.
+
+inline constexpr std::uint32_t passed_in_registers = 8;
+inline constexpr reloco::array<std::uint8_t, passed_in_registers> argument_numbers{{10, 11, 12, 13, 14, 15, 16, 17}};
+/** t0, t1 and a0 to a7; s1 to s11. */
+inline constexpr register_file homes{0x0003FC60U, 0x0FFC0200U, argument_numbers};
+
+/** @brief How many bits of a value count. */
+[[nodiscard]] constexpr unsigned bits_of(type t) noexcept {
+  return ir::is_integer(t) ? ir::integer_bits(t) : t == type::f32 ? 32U : 64U;
+}
+
+[[nodiscard]] constexpr access access_of(type t) noexcept {
+  switch (bits_of(t)) {
+  case 1:
+  case 8:
+    return access::u8;
+  case 16:
+    return access::u16;
+  case 32:
+    return access::s32;
+  default:
+    return access::w64;
+  }
+}
+
+/** @brief A comparison of two registers. */
+struct truth {
+  cond c = cond::equal;
+  reg a = reg::zero;
+  reg b = reg::zero;
+};
+
+/** @brief See `generator.hpp`. */
+struct machine {
+  using encoder = rv::encoder;
+  using reg = rv::reg;
+  using label = rv::label;
+  using truth = rv::truth;
+  using word = std::uint64_t;
+  static constexpr reg work_2 = rv::work_2;
+  static constexpr register_file homes = rv::homes;
+  [[nodiscard]] static constexpr truth negate(truth t) noexcept {
+    t.c = arch::riscv::negate(t.c);
+    return t;
+  }
+  [[nodiscard]] static constexpr std::uint64_t held(type t, std::uint64_t bits) noexcept {
+    return bits_of(t) == 32U && (bits >> 31U & 1U) != 0U ? bits | 0xFFFFFFFF00000000U : bits;
+  }
+};
+
+/** @brief The address of an external, in the code. */
+struct literal {
+  label at{};
+  ir::symbol to{};
+};
+
+/** @brief Generates the code of one function. */
+class RELOCO_OWNER function_generator : public generator_base<function_generator, machine> {
+public:
+  function_generator(encoder &e RELOCO_LIFETIMEBOUND, const ir::module &m RELOCO_LIFETIMEBOUND,
+                     const ir::function &f RELOCO_LIFETIMEBOUND,
+                     reloco::span<const label> functions RELOCO_LIFETIMEBOUND, const riscv_options &options,
+                     machine_code &out RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept
+      : generator_base(e, m, f, out, alloc), functions_(functions), options_(options), literals_(alloc) {}
+
+private:
+  friend generator_base;
+
+  [[nodiscard]] selection_rules rules() const noexcept {
+    selection_rules rules;
+    rules.compare_and_use = true;
+    rules.most_sum_shift = options_.zba ? 3 : 0;
+    return rules;
+  }
+
+  // --- The frame, and above it the registers that were saved ---
+
+  [[nodiscard]] static constexpr std::uint32_t words_on_stack(std::uint32_t count) noexcept {
+    return count > passed_in_registers ? count - passed_in_registers : 0U;
+  }
+  [[nodiscard]] static constexpr reg argument(std::uint32_t i) noexcept {
+    return static_cast<reg>(static_cast<std::uint32_t>(reg::a0) + i);
+  }
+  /** @brief The argument @p i that this function was given. */
+  [[nodiscard]] place given(std::uint32_t i) const noexcept {
+    return i < passed_in_registers ? in_register(argument(i))
+                                   : on_stack(frame_ + bytes(pushed_ + (i - passed_in_registers)));
+  }
+
+  void lay_out_frame() noexcept {
+    std::uint32_t outgoing = 0;
+    bool calls = false;
+    for (const ir::instruction &in : f_.instructions()) {
+      if (in.op == opcode::call) { // the arguments of a tail call go where those of this function are
+        calls = true;
+        const std::uint32_t needed = words_on_stack(in.operand_count - 1U);
+        outgoing = outgoing < needed ? needed : outgoing;
+      }
+    }
+    if (calls) {
+      push(reg::ra);
+      push(reg::fp);
+    }
+    for (std::uint32_t left = homes_.used() & homes.kept; left != 0U; left &= left - 1U) {
+      push(static_cast<reg>(reloco::trailing_zeros(left)));
+    }
+    std::size_t size = arrange_stack(outgoing, 0);
+    size += (size + pushed_) % 2U; // sp is always a multiple of 16
+    if (size > options_.most_frame / 8U || size > 1U << 20U) {
+      refuse("the function needs more stack than allowed");
+      return;
+    }
+    frame_ = bytes(size);
+  }
+  void push(reg r) noexcept {
+    saves_[pushed_] = r;
+    ++pushed_;
+  }
+  /** @brief sp goes down in one step if everything can be reached then, or else first by what is pushed. */
+  [[nodiscard]] std::int32_t first_step() const noexcept {
+    const std::int32_t whole = frame_ + bytes(pushed_);
+    return is_small(whole) ? whole : bytes(pushed_);
+  }
+  /** @brief The registers are saved from the highest address down, which makes the first two a frame record. */
+  [[nodiscard]] std::int32_t save_offset(std::size_t i) const noexcept { return first_step() - bytes(i + 1U); }
+
+  void prologue() noexcept {
+    const std::int32_t first = first_step();
+    move_stack(-first);
+    for (std::size_t i = 0; i < pushed_; ++i) {
+      e_.store(access::w64, saves_[i], reg::sp, save_offset(i));
+    }
+    if (pushed_ > 0U && saves_[0] == reg::ra) {
+      e_.alu(op_imm::add, reg::fp, reg::sp, first);
+    }
+    move_stack(first - frame_ - bytes(pushed_));
+    const ir::block_info entry = f_.blocks()[0];
+    const bool host = m_.symbols()[f_.self().index].kind == ir::symbol_kind::host;
+    for (std::uint32_t i = 0; i < entry.shape.parameter_count && !failed_; ++i) {
+      const std::uint32_t v = entry.first_parameter + i;
+      if (host) {
+        clear_above(f_.values()[v].of, given(i));
+      }
+      add_move(home(v), given(i));
+    }
+    do_moves();
+  }
+  void move_stack(std::int32_t by) noexcept {
+    if (is_small(by)) {
+      if (by != 0) {
+        e_.alu(op_imm::add, reg::sp, reg::sp, by);
+      }
+      return;
+    }
+    e_.load_immediate(far_base, static_cast<std::uint64_t>(std::int64_t{by}));
+    e_.alu(op::add, reg::sp, reg::sp, far_base);
+  }
+  /** @brief Callers extend small values, but as their type in C++ says, which may be with a sign. */
+  void clear_above(type t, const place &p) noexcept {
+    if (bits_of(t) == 64U) {
+      return;
+    }
+    const reg r = in_some_register(p, work);
+    cut(t, r, r);
+    if (p.where == place::kind::stack) { // the words belong to the function that is called
+      copy(p, in_register(r));
+    }
+  }
+  void epilogue() noexcept {
+    const std::int32_t first = first_step();
+    move_stack(frame_ + bytes(pushed_) - first);
+    for (std::size_t i = 0; i < pushed_; ++i) {
+      e_.load(access::w64, saves_[i], reg::sp, save_offset(i));
+    }
+    move_stack(first);
+  }
+
+  // --- Values ---
+
+  struct address {
+    reg base = reg::sp;
+    std::int64_t offset = 0;
+  };
+  /** @brief The lowest 12 bits of @p offset, as a number with a sign; the rest is a multiple of 4096. */
+  [[nodiscard]] static constexpr std::int64_t low_part(std::int64_t offset) noexcept {
+    return ((offset % 4096) + 4096 + 2048) % 4096 - 2048;
+  }
+  /** @brief `base + offset`, with @p other for the part that is too great for an instruction. */
+  [[nodiscard]] address reach(reg base, std::int64_t offset, reg other) noexcept {
+    if (is_small(offset)) {
+      return address{base, offset};
+    }
+    const std::int64_t low = low_part(offset);
+    e_.load_immediate(other, static_cast<std::uint64_t>(offset - low));
+    e_.alu(op::add, other, other, base);
+    return address{other, low};
+  }
+
+  void copy(reg to, const place &from) noexcept {
+    if (from.is_constant()) {
+      e_.load_immediate(to, from.bits);
+    } else if (from.where == place::kind::stack) {
+      const address at = reach(reg::sp, from.offset, far_base);
+      e_.load(access::w64, to, at.base, at.offset);
+    } else if (from.in != to) {
+      e_.move(to, from.in);
+    }
+  }
+  /** @brief May change `work` if @p from is not a register. */
+  void copy(const place &to, const place &from) noexcept {
+    if (to.where == place::kind::reg) {
+      copy(to.in, from);
+      return;
+    }
+    const reg r = in_some_register(from, work);
+    const address at = reach(reg::sp, to.offset, far_base);
+    e_.store(access::w64, r, at.base, at.offset);
+  }
+  /** @brief A register that holds the value: its home, `zero`, or else @p other, into which it is loaded. */
+  [[nodiscard]] reg in_some_register(const place &p, reg other) noexcept {
+    if (p.where == place::kind::reg) {
+      return p.in;
+    }
+    if (p.is_constant() && p.bits == 0U) {
+      return reg::zero;
+    }
+    copy(other, p);
+    return other;
+  }
+  /** @brief A register to compute @p to in, which may be that of an operand: for the last instruction. */
+  [[nodiscard]] static reg last_register(const place &to) noexcept {
+    return to.where == place::kind::reg ? to.in : work;
+  }
+  [[nodiscard]] static constexpr std::int64_t signed_bits(const place &p) noexcept {
+    return static_cast<std::int64_t>(p.bits);
+  }
+
+  /** @brief The bits of @p t of @p from, whatever is above, as such a value is held. */
+  void cut(type t, reg to, reg from) noexcept {
+    switch (bits_of(t)) {
+    case 1:
+      return e_.alu(op_imm::and_, to, from, 1);
+    case 8:
+      return e_.alu(op_imm::and_, to, from, 255);
+    case 16:
+      if (options_.zbb) {
+        return e_.unary(unary_op::zext_h_64, to, from);
+      }
+      e_.shift(shift_op::sll, to, from, 48);
+      return e_.shift(shift_op::srl, to, to, 48);
+    case 32:
+      return e_.alu(op_imm::addw, to, from, 0);
+    default:
+      return copy(to, in_register(from));
+    }
+  }
+  /** @brief What is left to do after an operation in the size of @p t: nothing for 32 and 64 bits. */
+  void tidy(type t, reg r) noexcept {
+    if (bits_of(t) < 32U) {
+      cut(t, r, r);
+    }
+  }
+  /** @brief The number in @p from without a sign, in 64 bits. */
+  void extend(type t, reg to, reg from) noexcept {
+    if (bits_of(t) != 32U) {
+      copy(to, in_register(from));
+    } else if (options_.zba) {
+      e_.alu(op::add_uw, to, from, reg::zero);
+    } else {
+      e_.shift(shift_op::sll, to, from, 32);
+      e_.shift(shift_op::srl, to, to, 32);
+    }
+  }
+  /** @brief The number in @p from with its sign, in 64 bits. */
+  void extend_sign(type t, reg to, reg from) noexcept {
+    const unsigned bits = bits_of(t);
+    if (bits >= 32U) {
+      copy(to, in_register(from));
+    } else if (options_.zbb && bits >= 8U) {
+      e_.unary(bits == 8U ? unary_op::sext_b : unary_op::sext_h, to, from);
+    } else {
+      e_.shift(shift_op::sll, to, from, 64U - bits);
+      e_.shift(shift_op::sra, to, to, 64U - bits);
+    }
+  }
+  /** @brief The operand as a signed number, in some register. */
+  [[nodiscard]] reg with_sign(type t, const place &p, reg other) noexcept {
+    if (bits_of(t) >= 32U) {
+      return in_some_register(p, other);
+    }
+    if (p.is_constant()) {
+      e_.load_immediate(other, ir::eval_sext(t, type::i64, p.bits));
+    } else {
+      const reg r = in_some_register(p, other);
+      extend_sign(t, other, r);
+    }
+    return other;
+  }
+  [[nodiscard]] reg with_sign_if(bool is_signed, type t, const place &p, reg other) noexcept {
+    return is_signed ? with_sign(t, p, other) : in_some_register(p, other);
+  }
+
+  // --- Integers ---
+
+  /** @brief @p one, or for `i32` @p other. */
+  template <class Op> [[nodiscard]] static constexpr Op sized(type t, Op one, Op other) noexcept {
+    return bits_of(t) == 32U ? other : one;
+  }
+
+  void integer(const ir::instruction &in) noexcept {
+    switch (static_cast<ir::int_op>(in.sub)) {
+    case ir::int_op::add:
+      return add_or_subtract(in, false);
+    case ir::int_op::sub:
+      return add_or_subtract(in, true);
+    case ir::int_op::and_:
+      return bitwise(in, op::and_, op_imm::and_);
+    case ir::int_op::or_:
+      return bitwise(in, op::or_, op_imm::or_);
+    case ir::int_op::xor_:
+      return bitwise(in, op::xor_, op_imm::xor_);
+    case ir::int_op::mul:
+      return simple(in, sized(in.of, op::mul, op::mulw), false);
+    case ir::int_op::umulh:
+      return upper_product(in, false);
+    case ir::int_op::smulh:
+      return upper_product(in, true);
+    case ir::int_op::udiv:
+      return simple(in, sized(in.of, op::divu, op::divuw), false);
+    case ir::int_op::sdiv:
+      return simple(in, sized(in.of, op::div, op::divw), true);
+    case ir::int_op::urem:
+      return simple(in, sized(in.of, op::remu, op::remuw), false);
+    case ir::int_op::srem:
+      return simple(in, sized(in.of, op::rem, op::remw), true);
+    case ir::int_op::shl:
+      return shift(in, sized(in.of, op::sll, op::sllw), sized(in.of, shift_op::sll, shift_op::sllw));
+    case ir::int_op::lshr:
+      return shift(in, sized(in.of, op::srl, op::srlw), sized(in.of, shift_op::srl, shift_op::srlw));
+    case ir::int_op::ashr:
+      return shift(in, sized(in.of, op::sra, op::sraw), sized(in.of, shift_op::sra, shift_op::sraw));
+    case ir::int_op::rotl:
+      return rotate(in, true);
+    case ir::int_op::rotr:
+      return rotate(in, false);
+    case ir::int_op::umin:
+      return choice(in, cond::below, op::minu, false);
+    case ir::int_op::umax:
+      return choice(in, cond::above_equal, op::maxu, false);
+    case ir::int_op::smin:
+      return choice(in, cond::less, op::min, true);
+    case ir::int_op::smax:
+      return choice(in, cond::greater_equal, op::max, true);
+    }
+  }
+
+  /** @brief One instruction, with both operands in registers. Division gives what the IR wants. */
+  void simple(const ir::instruction &in, op o, bool is_signed) noexcept {
+    const place to = result(in);
+    const reg x = last_register(to);
+    const reg a = with_sign_if(is_signed, in.of, operand(in, 0), work);
+    const reg b = with_sign_if(is_signed, in.of, operand(in, 1), work_2);
+    e_.alu(o, x, a, b);
+    tidy(in.of, x);
+    copy(to, in_register(x));
+  }
+
+  void add_or_subtract(const ir::instruction &in, bool subtracts) noexcept {
+    const place to = result(in);
+    const reg x = last_register(to);
+    for (const std::size_t i : {std::size_t{1}, std::size_t{0}}) {
+      if (!subtracts && takes(in, i, opcode::integer)) {
+        const reg a = in_some_register(operand(in, 1U - i), work);
+        add_shifted(x, word(in, i), a);
+        if (bits_of(in.of) == 32U) {
+          cut(in.of, x, x);
+        }
+        copy(to, in_register(x));
+        return;
+      }
+    }
+    place a = operand(in, 0);
+    place b = operand(in, 1);
+    if (a.is_constant() && !subtracts) {
+      std::swap(a, b);
+    }
+    const reg r = in_some_register(a, work);
+    // The number to add for a constant; the one to subtract may have no opposite, but is too great then.
+    const std::int64_t n = subtracts && b.bits != std::uint64_t{1} << 63U ? -signed_bits(b) : signed_bits(b);
+    if (b.is_constant() && is_small(n)) {
+      e_.alu(sized(in.of, op_imm::add, op_imm::addw), x, r, n);
+    } else {
+      const reg s = in_some_register(b, work_2);
+      e_.alu(subtracts ? sized(in.of, op::sub, op::subw) : sized(in.of, op::add, op::addw), x, r, s);
+    }
+    tidy(in.of, x);
+    copy(to, in_register(x));
+  }
+  /** @brief Adds @p base and @p v, which is an absorbed shift to the left by 0 to 3. */
+  void add_shifted(reg to, std::uint32_t v, reg base) noexcept {
+    const reloco::optional<ir::instruction> by = chosen_.absorbed(f_, v);
+    const std::uint64_t amount = home(word(by.value(), 1)).bits;
+    const reg index = in_some_register(home(word(by.value(), 0)), work_2);
+    e_.alu(amount == 0U   ? op::add
+           : amount == 1U ? op::sh1add
+           : amount == 2U ? op::sh2add
+                          : op::sh3add,
+           to, index, base);
+  }
+
+  void bitwise(const ir::instruction &in, op o, op_imm with_number) noexcept {
+    const place to = result(in);
+    const reg x = last_register(to);
+    place a = operand(in, 0);
+    place b = operand(in, 1);
+    if (a.is_constant()) {
+      std::swap(a, b);
+    }
+    const reg r = in_some_register(a, work);
+    if (b.is_constant() && is_small(signed_bits(b))) {
+      e_.alu(with_number, x, r, signed_bits(b));
+    } else {
+      const reg s = in_some_register(b, work_2);
+      e_.alu(o, x, r, s);
+    }
+    copy(to, in_register(x));
+  }
+
+  void upper_product(const ir::instruction &in, bool is_signed) noexcept {
+    const place to = result(in);
+    const reg x = last_register(to);
+    const unsigned bits = bits_of(in.of);
+    const reg a = with_sign_if(is_signed, in.of, operand(in, 0), work);
+    const reg b = with_sign_if(is_signed, in.of, operand(in, 1), work_2);
+    if (bits == 64U) {
+      e_.alu(is_signed ? op::mulh : op::mulhu, x, a, b);
+    } else if (bits == 32U && !is_signed) {
+      product_of_32(x, a, b);
+      e_.shift(shift_op::sra, x, x, 32);
+    } else {
+      e_.alu(op::mul, x, a, b);
+      e_.shift(shift_op::sra, x, x, bits);
+      tidy(in.of, x);
+    }
+    copy(to, in_register(x));
+  }
+  /** @brief All 64 bits of the product without signs. The registers to work with are `work` and `work_2`. */
+  void product_of_32(reg to, reg a, reg b) noexcept {
+    e_.shift(shift_op::sll, work, a, 32);
+    e_.shift(shift_op::sll, work_2, b, 32);
+    e_.alu(op::mulhu, to, work, work_2);
+  }
+
+  /** @brief The amount modulo the bits of @p t, where the CPU does not do that itself. */
+  [[nodiscard]] reg amount_of(type t, const place &by, reg other) noexcept {
+    const reg n = in_some_register(by, other);
+    if (bits_of(t) >= 32U) {
+      return n;
+    }
+    e_.alu(op_imm::and_, other, n, bits_of(t) - 1U);
+    return other;
+  }
+
+  void shift(const ir::instruction &in, op o, shift_op with_number) noexcept {
+    const place to = result(in);
+    const place by = operand(in, 1);
+    const bool is_signed = in.sub == static_cast<std::uint8_t>(ir::int_op::ashr);
+    const reg x = last_register(to);
+    const reg a = with_sign_if(is_signed, in.of, operand(in, 0), work);
+    if (by.is_constant()) {
+      e_.shift(with_number, x, a, static_cast<unsigned>(by.bits % bits_of(in.of)));
+    } else {
+      const reg n = amount_of(in.of, by, work_2);
+      e_.alu(o, x, a, n);
+    }
+    if (in.sub != static_cast<std::uint8_t>(ir::int_op::lshr)) {
+      tidy(in.of, x);
+    }
+    copy(to, in_register(x));
+  }
+
+  void rotate(const ir::instruction &in, bool left) noexcept {
+    const place to = result(in);
+    const place by = operand(in, 1);
+    const unsigned bits = bits_of(in.of);
+    const reg x = last_register(to);
+    const reg a = in_some_register(operand(in, 0), work);
+    if (by.is_constant()) {
+      const auto right = static_cast<unsigned>((left ? 0U - by.bits : by.bits) % bits);
+      if (right == 0U) {
+        copy(x, in_register(a));
+      } else if (options_.zbb && bits >= 32U) {
+        e_.shift(sized(in.of, shift_op::ror, shift_op::rorw), x, a, right);
+      } else {
+        e_.shift(sized(in.of, shift_op::srl, shift_op::srlw), work_3, a, right);
+        e_.shift(sized(in.of, shift_op::sll, shift_op::sllw), x, a, bits - right);
+        e_.alu(op::or_, x, x, work_3);
+      }
+    } else if (options_.zbb && bits >= 32U) {
+      const reg n = in_some_register(by, work_2);
+      e_.alu(left ? sized(in.of, op::rol, op::rolw) : sized(in.of, op::ror, op::rorw), x, a, n);
+    } else {
+      const reg n = amount_of(in.of, by, work_2);
+      const op there = sized(in.of, op::sll, op::sllw);
+      const op back = sized(in.of, op::srl, op::srlw);
+      e_.alu(left ? there : back, work_3, a, n);
+      e_.alu(op::sub, work_2, reg::zero, n);
+      if (bits < 32U) {
+        e_.alu(op_imm::and_, work_2, work_2, bits - 1U);
+      }
+      e_.alu(left ? back : there, x, a, work_2);
+      e_.alu(op::or_, x, x, work_3);
+    }
+    tidy(in.of, x);
+    copy(to, in_register(x));
+  }
+
+  /** @brief The first operand if @p first holds between the two, or else the second. */
+  void choice(const ir::instruction &in, cond first, op o, bool is_signed) noexcept {
+    const place to = result(in);
+    const reg a = with_sign_if(is_signed, in.of, operand(in, 0), work);
+    const reg b = with_sign_if(is_signed, in.of, operand(in, 1), work_2);
+    const bool narrow = is_signed && bits_of(in.of) < 32U;
+    if (!options_.zbb) {
+      choose(narrow ? in_register(work_3) : to, truth{first, a, b}, in_register(a), in_register(b));
+      if (narrow) {
+        cut(in.of, work_3, work_3);
+        copy(to, in_register(work_3));
+      }
+      return;
+    }
+    const reg x = last_register(to);
+    e_.alu(o, x, a, b);
+    if (narrow) {
+      cut(in.of, x, x);
+    }
+    copy(to, in_register(x));
+  }
+
+  void unary(const ir::instruction &in) noexcept {
+    const place to = result(in);
+    const reg x = last_register(to);
+    const unsigned bits = bits_of(in.of);
+    const reg a = in_some_register(operand(in, 0), work);
+    switch (static_cast<ir::int_unary_op>(in.sub)) {
+    case ir::int_unary_op::neg:
+      e_.alu(sized(in.of, op::sub, op::subw), x, reg::zero, a);
+      tidy(in.of, x);
+      break;
+    case ir::int_unary_op::not_:
+      e_.alu(op_imm::xor_, x, a, -1);
+      tidy(in.of, x);
+      break;
+    case ir::int_unary_op::clz:
+      leading_zeros(in.of, x, a);
+      break;
+    case ir::int_unary_op::ctz:
+      trailing_zeros(in.of, x, a);
+      break;
+    case ir::int_unary_op::popcnt:
+      if (options_.zbb) {
+        e_.unary(sized(in.of, unary_op::cpop, unary_op::cpopw), x, a);
+      } else {
+        extend(in.of, work, a);
+        count_bits(x, bits);
+      }
+      break;
+    case ir::int_unary_op::bswap:
+      swap_bytes(in.of, x, a);
+      break;
+    }
+    copy(to, in_register(x));
+  }
+
+  void leading_zeros(type t, reg to, reg from) noexcept {
+    const unsigned bits = bits_of(t);
+    if (options_.zbb) {
+      e_.unary(sized(t, unary_op::clz, unary_op::clzw), to, from);
+      if (bits < 32U) {
+        e_.alu(op_imm::add, to, to, -static_cast<std::int64_t>(64U - bits));
+      }
+      return;
+    }
+    // Every bit below the first one becomes one as well. The others are counted.
+    extend(t, work, from);
+    for (unsigned by = 1; by < bits; by *= 2U) {
+      e_.shift(shift_op::srl, work_2, work, by);
+      e_.alu(op::or_, work, work, work_2);
+    }
+    count_bits(to, bits);
+    e_.load_immediate(work_2, bits);
+    e_.alu(op::sub, to, work_2, to);
+  }
+  void trailing_zeros(type t, reg to, reg from) noexcept {
+    const unsigned bits = bits_of(t);
+    if (bits < 32U) { // stops there
+      e_.load_immediate(work_2, std::uint64_t{1} << bits);
+      e_.alu(op::or_, work, from, work_2);
+      from = work;
+    }
+    if (options_.zbb) {
+      e_.unary(sized(t, unary_op::ctz, unary_op::ctzw), to, from);
+      return;
+    }
+    // Ones where there were zeros below the first one.
+    e_.alu(op_imm::add, work_2, from, -1);
+    e_.alu(op_imm::xor_, work, from, -1);
+    e_.alu(op::and_, work, work, work_2);
+    extend(t, work, work);
+    count_bits(to, bits < 32U ? 2U * bits : bits);
+  }
+  /** @brief @p byte in every byte of a register, or in its lowest 4 for up to 32 @p bits. Changes `work_4`. */
+  void load_pattern(reg to, std::uint32_t half, unsigned bits) noexcept {
+    if (bits <= 32U) {
+      e_.load_immediate(to, half);
+      return;
+    }
+    e_.load_immediate(to, static_cast<std::uint64_t>(std::int64_t{static_cast<std::int32_t>(half)}));
+    e_.shift(shift_op::sll, work_4, to, 32);
+    e_.alu(op::add, to, to, work_4);
+    RELOCO_ASSERT((half >> 31U) == 0U, "riscv: the halves of a pattern would differ");
+  }
+  /** @brief How many of the lowest @p bits of `work` are 1; the others are 0. Changes all registers to work with. */
+  void count_bits(reg to, unsigned bits) noexcept {
+    // The sums of 2, 4 and 8 bits next to each other, and then of all bytes.
+    load_pattern(work_3, 0x55555555U, bits);
+    e_.shift(shift_op::srl, work_2, work, 1);
+    e_.alu(op::and_, work_2, work_2, work_3);
+    e_.alu(op::sub, work, work, work_2);
+    load_pattern(work_3, 0x33333333U, bits);
+    e_.shift(shift_op::srl, work_2, work, 2);
+    e_.alu(op::and_, work_2, work_2, work_3);
+    e_.alu(op::and_, work, work, work_3);
+    e_.alu(op::add, work, work, work_2);
+    load_pattern(work_3, 0x0F0F0F0FU, bits);
+    e_.shift(shift_op::srl, work_2, work, 4);
+    e_.alu(op::add, work, work, work_2);
+    e_.alu(op::and_, work, work, work_3);
+    load_pattern(work_3, 0x01010101U, bits);
+    e_.alu(bits <= 32U ? op::mulw : op::mul, work, work, work_3);
+    e_.shift(bits <= 32U ? shift_op::srlw : shift_op::srl, to, work, bits <= 32U ? 24U : 56U);
+  }
+
+  /** @brief May change all registers to work with but `work_3`, unless it is @p to. */
+  void swap_bytes(type t, reg to, reg from) noexcept {
+    const unsigned bits = bits_of(t);
+    if (options_.zbb) {
+      e_.unary(unary_op::rev8_64, to, from);
+      if (bits < 64U) {
+        e_.shift(bits == 32U ? shift_op::sra : shift_op::srl, to, to, 64U - bits);
+      }
+      return;
+    }
+    if (bits == 16U) {
+      e_.shift(shift_op::srl, work_2, from, 8);
+      e_.shift(shift_op::sll, work, from, 8);
+      e_.alu(op::or_, to, work, work_2);
+      cut(t, to, to);
+      return;
+    }
+    // Swaps bytes, then halves of 32 bits, and then halves of 64.
+    e_.move(work, from);
+    for (const unsigned by : {8U, 16U}) {
+      if (by == 16U && bits == 32U) {
+        break;
+      }
+      load_mask(work_2, by, bits);
+      e_.shift(shift_op::srl, work_4, work, by);
+      e_.alu(op::and_, work_4, work_4, work_2);
+      e_.alu(op::and_, work, work, work_2);
+      e_.shift(shift_op::sll, work, work, by);
+      e_.alu(op::or_, work, work, work_4);
+    }
+    const bool is_long = bits == 64U;
+    e_.shift(is_long ? shift_op::srl : shift_op::srlw, work_2, work, bits / 2U);
+    e_.shift(is_long ? shift_op::sll : shift_op::sllw, work, work, bits / 2U);
+    e_.alu(op::or_, to, work, work_2);
+  }
+  /** @brief Ones in every other group of @p by bits, the lowest one included. Changes `work_4`. */
+  void load_mask(reg to, unsigned by, unsigned bits) noexcept {
+    if (by == 8U) {
+      load_pattern(to, 0x00FF00FFU, bits);
+    } else {
+      e_.load_immediate(to, 0x0000FFFF0000FFFFU);
+    }
+  }
+
+  // --- Results with a flag ---
+
+  [[nodiscard]] bool wants_flag(const ir::instruction &in) const noexcept {
+    return chosen_.uses(in.first_result + 1U) != 0U;
+  }
+  /** @brief The results from two registers that are the home of no value. */
+  void two_results(const ir::instruction &in, reg value, reg flag) noexcept {
+    copy(result(in), in_register(value));
+    if (wants_flag(in)) {
+      copy(result(in, 1), in_register(flag));
+    }
+  }
+
+  void overflow(const ir::instruction &in) noexcept {
+    const auto what = static_cast<ir::overflow_op>(in.sub);
+    const bool is_signed = what != ir::overflow_op::umul;
+    const unsigned bits = bits_of(in.of);
+    const reg a = with_sign_if(is_signed, in.of, operand(in, 0), work);
+    const reg b = with_sign_if(is_signed, in.of, operand(in, 1), work_2);
+    const bool multiplies = what == ir::overflow_op::smul || what == ir::overflow_op::umul;
+    if (bits == 64U && !multiplies) {
+      const bool adds = what == ir::overflow_op::sadd;
+      e_.alu(adds ? op::add : op::sub, work_3, a, b);
+      // Adding a negative number has to give less, and subtracting one more.
+      e_.alu(op::slt, work_4, adds ? work_3 : a, adds ? a : work_3);
+      e_.alu(op_imm::slt, work_2, b, 0);
+      e_.alu(op::xor_, work_4, work_4, work_2);
+      two_results(in, work_3, work_4);
+      return;
+    }
+    if (bits == 64U) {
+      e_.alu(op::mul, work_3, a, b);
+      e_.alu(is_signed ? op::mulh : op::mulhu, work_4, a, b);
+      if (is_signed) {
+        e_.shift(shift_op::sra, work, work_3, 63);
+        e_.alu(op::xor_, work_4, work_4, work);
+      }
+    } else if (!is_signed) {
+      if (bits == 32U) {
+        product_of_32(work_3, a, b);
+      } else {
+        e_.alu(op::mul, work_3, a, b);
+      }
+      e_.shift(shift_op::srl, work_4, work_3, bits);
+      cut(in.of, work_3, work_3);
+    } else {
+      // The exact result is compared with what is left of it.
+      e_.alu(multiplies ? op::mul : what == ir::overflow_op::sadd ? op::add : op::sub, work, a, b);
+      cut(in.of, work_3, work);
+      extend_sign(in.of, work_4, work_3);
+      e_.alu(op::xor_, work_4, work_4, work);
+    }
+    e_.alu(op::sltu, work_4, reg::zero, work_4);
+    two_results(in, work_3, work_4);
+  }
+
+  void with_carry(const ir::instruction &in, bool subtracts) noexcept {
+    const unsigned bits = bits_of(in.of);
+    const place carry = operand(in, 2);
+    const bool starts = carry.is_constant() && carry.bits == 0U;
+    const bool flag = wants_flag(in);
+    const op o = subtracts ? sized(in.of, op::sub, op::subw) : sized(in.of, op::add, op::addw);
+    const reg a = in_some_register(operand(in, 0), work);
+    const reg b = in_some_register(operand(in, 1), work_2);
+    e_.alu(o, work_3, a, b);
+    if (bits < 32U) { // there is room above for the carry
+      if (!starts) {
+        const reg c = in_some_register(carry, work_4);
+        e_.alu(o, work_3, work_3, c);
+      }
+      if (flag) {
+        e_.shift(shift_op::srl, work_4, work_3, bits);
+        e_.alu(op_imm::and_, work_4, work_4, 1); // for a difference, a part of the sign
+      }
+      cut(in.of, work_3, work_3);
+      two_results(in, work_3, work_4);
+      return;
+    }
+    if (flag) {
+      e_.alu(op::sltu, work_4, subtracts ? a : work_3, subtracts ? b : a);
+    }
+    if (!starts) {
+      const reg c = in_some_register(carry, work);
+      if (flag) { // 0 - 1 borrows, and the greatest number + 1 carries
+        e_.alu(o, work_2, work_3, c);
+        e_.alu(op::sltu, work_3, subtracts ? work_3 : work_2, subtracts ? work_2 : work_3);
+        e_.alu(op::or_, work_4, work_4, work_3);
+        two_results(in, work_2, work_4);
+        return;
+      }
+      e_.alu(o, work_3, work_3, c);
+    }
+    two_results(in, work_3, work_4);
+  }
+
+  // --- Conditions ---
+
+  /** @brief What is returned holds if the `icmp` does. */
+  [[nodiscard]] truth compare(const ir::instruction &in) noexcept {
+    const auto c = static_cast<ir::int_cond>(in.sub);
+    const bool is_signed = c >= ir::int_cond::slt;
+    const reg a = with_sign_if(is_signed, in.of, operand(in, 0), work);
+    const reg b = with_sign_if(is_signed, in.of, operand(in, 1), work_2);
+    switch (c) {
+    case ir::int_cond::eq:
+      return truth{cond::equal, a, b};
+    case ir::int_cond::ne:
+      return truth{cond::not_equal, a, b};
+    case ir::int_cond::ult:
+      return truth{cond::below, a, b};
+    case ir::int_cond::ule:
+      return truth{cond::above_equal, b, a};
+    case ir::int_cond::ugt:
+      return truth{cond::below, b, a};
+    case ir::int_cond::uge:
+      return truth{cond::above_equal, a, b};
+    case ir::int_cond::slt:
+      return truth{cond::less, a, b};
+    case ir::int_cond::sle:
+      return truth{cond::greater_equal, b, a};
+    case ir::int_cond::sgt:
+      return truth{cond::less, b, a};
+    case ir::int_cond::sge:
+      return truth{cond::greater_equal, a, b};
+    }
+    return truth{};
+  }
+
+  /** @brief Tests the `i1` @p v; what is returned holds if it is true. May change the first two registers to work with.
+   */
+  [[nodiscard]] truth condition(std::uint32_t v) noexcept {
+    if (const reloco::optional<ir::instruction> by = chosen_.absorbed(f_, v)) {
+      if (by.value().op == opcode::icmp) {
+        return compare(by.value());
+      }
+      if (by.value().op == opcode::integer) { // the opposite of something
+        const std::uint32_t inner = word(by.value(), 0);
+        const reloco::optional<ir::instruction> compares = chosen_.absorbed(f_, inner);
+        const truth t = compares && compares.value().op == opcode::icmp ? compare(compares.value()) : tested(inner);
+        return machine::negate(t);
+      }
+    }
+    return tested(v);
+  }
+  [[nodiscard]] truth tested(std::uint32_t v) noexcept {
+    const reg r = in_some_register(home(v), work);
+    return truth{cond::not_equal, r, reg::zero};
+  }
+
+  /** @brief 1 if @p t holds, or else 0. */
+  void to_number(reg to, truth t) noexcept {
+    switch (t.c) {
+    case cond::equal:
+    case cond::not_equal: {
+      reg differs = t.a;
+      if (t.b != reg::zero) {
+        e_.alu(op::xor_, to, t.a, t.b);
+        differs = to;
+      }
+      if (t.c == cond::equal) {
+        e_.alu(op_imm::sltu, to, differs, 1);
+      } else {
+        e_.alu(op::sltu, to, reg::zero, differs);
+      }
+      return;
+    }
+    case cond::less:
+    case cond::greater_equal:
+      e_.alu(op::slt, to, t.a, t.b);
+      break;
+    case cond::below:
+    case cond::above_equal:
+      e_.alu(op::sltu, to, t.a, t.b);
+      break;
+    }
+    if (t.c == cond::greater_equal || t.c == cond::above_equal) {
+      e_.alu(op_imm::xor_, to, to, 1);
+    }
+  }
+
+  void comparison(const ir::instruction &in) noexcept {
+    const place to = result(in);
+    const reg x = last_register(to);
+    const auto c = static_cast<ir::int_cond>(in.sub);
+    const bool is_signed = c == ir::int_cond::slt || c == ir::int_cond::sge;
+    const bool ordered = is_signed || c == ir::int_cond::ult || c == ir::int_cond::uge;
+    const place b = operand(in, 1);
+    const std::uint64_t n = is_signed && bits_of(in.of) < 32U ? ir::eval_sext(in.of, type::i64, b.bits) : b.bits;
+    if (ordered && b.is_constant() && is_small(static_cast<std::int64_t>(n))) {
+      const reg a = with_sign_if(is_signed, in.of, operand(in, 0), work);
+      e_.alu(is_signed ? op_imm::slt : op_imm::sltu, x, a, static_cast<std::int64_t>(n));
+      if (c == ir::int_cond::sge || c == ir::int_cond::uge) {
+        e_.alu(op_imm::xor_, x, x, 1);
+      }
+    } else {
+      const truth t = compare(in);
+      to_number(x, t);
+    }
+    copy(to, in_register(x));
+  }
+
+  void select(const ir::instruction &in) noexcept {
+    const truth t = condition(word(in, 0));
+    const place to = result(in);
+    const place a = operand(in, 1);
+    const place b = operand(in, 2);
+    if (!options_.zicond) {
+      choose(to, t, a, b);
+      return;
+    }
+    // Zero, unless the condition is as it should be.
+    reg c = t.a;
+    const bool is_number = t.b == reg::zero && (t.c == cond::equal || t.c == cond::not_equal);
+    if (!is_number) {
+      to_number(work_3, t);
+      c = work_3;
+    }
+    const bool opposite = is_number && t.c == cond::equal;
+    const bool takes_a = !(a.is_constant() && a.bits == 0U);
+    const bool takes_b = !(b.is_constant() && b.bits == 0U);
+    if (c == work) { // which is needed for `a`
+      e_.move(work_3, work);
+      c = work_3;
+    }
+    if (takes_a) {
+      const reg r = in_some_register(a, work);
+      e_.alu(opposite ? op::czero_nez : op::czero_eqz, work_4, r, c);
+    }
+    if (takes_b) {
+      const reg r = in_some_register(b, work);
+      e_.alu(opposite ? op::czero_eqz : op::czero_nez, work_2, r, c);
+    }
+    const reg x = last_register(to);
+    if (takes_a && takes_b) {
+      e_.alu(op::or_, x, work_4, work_2);
+    } else {
+      copy(x, takes_a ? in_register(work_4) : takes_b ? in_register(work_2) : number(0));
+    }
+    copy(to, in_register(x));
+  }
+
+  /** @brief @p a if @p t holds, or else @p b: one is there first, and a branch jumps over the other. */
+  void choose(const place &to, truth t, const place &a, const place &b) noexcept {
+    const bool direct = to.where == place::kind::reg && to.in != t.a && to.in != t.b;
+    const reg x = direct ? to.in : work_3;
+    const bool has_b = b.is(x);
+    if (!has_b) {
+      copy(x, a);
+    }
+    const label over = e_.new_label();
+    const truth skips = has_b ? machine::negate(t) : t;
+    e_.branch_over(skips.c, skips.a, skips.b, over);
+    copy(x, has_b ? a : b);
+    e_.bind(over);
+    copy(to, in_register(x));
+  }
+
+  // --- Conversions and addresses ---
+
+  void convert(const ir::instruction &in) noexcept {
+    const type from = f_.values()[word(in, 0)].of;
+    const place to = result(in);
+    const reg x = last_register(to);
+    const reg a = in_some_register(operand(in, 0), work);
+    if (in.op == opcode::sext) {
+      extend_sign(from, x, a);
+      tidy(in.of, x);
+    } else if (in.op == opcode::trunc) {
+      cut(in.of, x, a);
+    } else {
+      extend(from, x, a);
+    }
+    copy(to, in_register(x));
+  }
+
+  void pointer(const ir::instruction &in) noexcept {
+    const place to = result(in);
+    const reg x = last_register(to);
+    const reg base = in_some_register(operand(in, 0), work);
+    if (takes(in, 1, opcode::integer)) {
+      add_shifted(x, word(in, 1), base);
+      copy(to, in_register(x));
+      return;
+    }
+    const place by = operand(in, 1);
+    const bool is_signed = in.op == opcode::ptradd_s;
+    if (by.is_constant()) {
+      const std::uint64_t bits = bits_of(in.of) == 32U ? by.bits & 0xFFFFFFFFU : by.bits;
+      add_number(x, base, is_signed ? ir::eval_sext(in.of, type::i64, bits) : bits);
+    } else if (!is_signed && bits_of(in.of) == 32U && options_.zba) {
+      const reg index = in_some_register(by, work_2);
+      e_.alu(op::add_uw, x, index, base);
+    } else if (!is_signed && bits_of(in.of) == 32U) {
+      const reg index = in_some_register(by, work_2);
+      extend(in.of, work_2, index);
+      e_.alu(op::add, x, base, work_2);
+    } else {
+      const reg index = with_sign_if(is_signed, in.of, by, work_2);
+      e_.alu(op::add, x, base, index);
+    }
+    copy(to, in_register(x));
+  }
+  void add_number(reg to, reg a, std::uint64_t n) noexcept {
+    if (is_small(static_cast<std::int64_t>(n))) {
+      e_.alu(op_imm::add, to, a, static_cast<std::int64_t>(n));
+      return;
+    }
+    e_.load_immediate(work_2, n);
+    e_.alu(op::add, to, a, work_2);
+  }
+
+  // --- Memory ---
+
+  void memory_access(const ir::instruction &in) noexcept {
+    const bool stores = in.op == opcode::store;
+    const std::size_t pointer_at = stores ? 3U : 2U;
+    const bool has_slow = in.flags.contains(ir::attribute::has_slow);
+    label back{};
+    if (has_slow) {
+      const truth fast = condition(word(in, pointer_at + 1U));
+      back = detour_unless(fast, static_cast<std::uint32_t>(pointer_at + 2U));
+    }
+    const bool swaps = in.flags.contains(ir::attribute::big) && bits_of(in.of) > 8U;
+    const place to = stores ? place{} : result(in);
+    reg x = last_register(to);
+    if (stores) {
+      x = in_some_register(operand(in, 2), work_3);
+      if (swaps) {
+        swap_bytes(in.of, work_3, x);
+        x = work_3;
+      }
+    }
+    const reg pointer = in_some_register(home(word(in, pointer_at)), work);
+    const address at = reach(pointer, static_cast<std::int32_t>(word(in, 1)), work_2);
+    if (stores) {
+      e_.store(access_of(in.of), x, at.base, at.offset);
+    } else {
+      e_.load(access_of(in.of), x, at.base, at.offset);
+      if (swaps) {
+        swap_bytes(in.of, x, x);
+      }
+      copy(to, in_register(x));
+    }
+    if (has_slow) {
+      e_.bind(back);
+    }
+  }
+
+  // --- What generator_base asks for ---
+
+  void jump_if(truth t, label l) noexcept { e_.branch(t.c, t.a, t.b, l); }
+  void note_site(std::uint32_t which) noexcept { copy(on_stack(site_number()), number(which)); }
+  void jump_unless_site(std::uint32_t which, label l) noexcept {
+    copy(work, on_stack(site_number()));
+    const reg n = in_some_register(number(which), work_2);
+    e_.branch(cond::not_equal, work, n, l);
+  }
+  void between_instructions() noexcept {}
+  void after_jump() noexcept {}
+
+  // --- Calls ---
+
+  /** @brief The results of functions that C++ knows are in fewer registers. */
+  [[nodiscard]] std::uint32_t most_results(ir::symbol s) const noexcept {
+    return m_.symbols()[s.index].kind == ir::symbol_kind::internal ? passed_in_registers : 2U;
+  }
+
+  void call(const ir::instruction &in) noexcept {
+    const ir::symbol callee{word(in, 0)};
+    if (in.result_count > most_results(callee)) {
+      refuse("the call has more results than there are registers for them");
+      return;
+    }
+    for (std::uint32_t i = 0; i + 1U < in.operand_count; ++i) {
+      const place to =
+          i < passed_in_registers ? in_register(argument(i)) : on_stack(bytes(std::size_t{i} - passed_in_registers));
+      add_move(to, operand(in, i + std::size_t{1}));
+    }
+    do_moves();
+    const bool external = m_.symbols()[callee.index].kind == ir::symbol_kind::external;
+    if (external) {
+      const literal l{e_.new_label(), callee};
+      const auto added = literals_.try_push_back(l);
+      check(added);
+      e_.load_word(work, l.at);
+      e_.call(work);
+    } else {
+      e_.call(functions_[callee.index]);
+    }
+    for (std::uint32_t i = 0; i < in.result_count; ++i) {
+      const place from = in_register(argument(i));
+      if (external) {
+        clear_above(f_.values()[std::size_t{in.first_result} + i].of, from);
+      }
+      add_move(result(in, i), from);
+    }
+    do_moves();
+  }
+
+  /** @brief Both functions are internal, by the rules of the IR. */
+  void tail_call(const ir::instruction &in) noexcept {
+    const ir::symbol callee{word(in, 0)};
+    if (words_on_stack(in.operand_count - 1U) > words_on_stack(f_.blocks()[0].shape.parameter_count)) {
+      refuse("the tail call passes more arguments on the stack than its function was given");
+      return;
+    }
+    for (std::uint32_t i = 0; i + 1U < in.operand_count; ++i) {
+      add_move(given(i), operand(in, i + std::size_t{1}));
+    }
+    do_moves();
+    epilogue();
+    e_.jump_to_function(functions_[callee.index], work);
+  }
+
+  void ret(const ir::instruction &in) noexcept {
+    if (in.operand_count > most_results(f_.self())) {
+      refuse("the function has more results than there are registers for them");
+      return;
+    }
+    for (std::uint32_t i = 0; i < in.operand_count; ++i) {
+      add_move(in_register(argument(i)), operand(in, i));
+    }
+    do_moves();
+    epilogue();
+    e_.ret();
+  }
+
+  /** @brief The addresses of externals, after the code that needs them. */
+  void finish() noexcept {
+    if (literals_.empty()) {
+      return;
+    }
+    e_.align(8);
+    for (std::size_t i = 0; i < literals_.size(); ++i) {
+      const literal l = literals_[i];
+      e_.bind(l.at);
+      const auto added = out_.addresses.try_push_back(address_slot{static_cast<std::uint32_t>(e_.size()), l.to});
+      check(added);
+      e_.word(0);
+      e_.word(0);
+    }
+  }
+
+  // --- Everything ---
+
+  void instruction(const ir::instruction &in) noexcept {
+    switch (in.op) {
+    case opcode::integer:
+      return integer(in);
+    case opcode::unary:
+      return unary(in);
+    case opcode::icmp:
+      return comparison(in);
+    case opcode::overflow:
+      return overflow(in);
+    case opcode::add_carry:
+      return with_carry(in, false);
+    case opcode::sub_borrow:
+      return with_carry(in, true);
+    case opcode::select:
+      return select(in);
+    case opcode::zext:
+    case opcode::sext:
+    case opcode::trunc:
+      return convert(in);
+    case opcode::ptradd:
+    case opcode::ptradd_s:
+      return pointer(in);
+    case opcode::load:
+    case opcode::store:
+      return memory_access(in);
+    case opcode::detour:
+      return detour(in);
+    case opcode::call:
+      return call(in);
+    case opcode::guard:
+      return guard(in);
+    case opcode::source:
+      return position(word(in, 0));
+    case opcode::br:
+      return go_to(in, 0);
+    case opcode::br_if:
+      return branch(in);
+    case opcode::ret:
+      return ret(in);
+    case opcode::tail_call:
+      return tail_call(in);
+    case opcode::resume:
+      return resume(in);
+    case opcode::trap:
+      return e_.trap();
+    }
+  }
+
+  reloco::span<const label> functions_;
+  riscv_options options_;
+  reloco::vector<literal> literals_;
+  reloco::array<reg, 13> saves_{}; ///< Saved registers, from the highest address down.
+  std::size_t pushed_ = 0;         ///< How many of these there are.
+  std::int32_t frame_ = 0;         ///< Bytes below them.
+};
+
+} // namespace detail::rv
+
+MICROJIT_API reloco::expected<machine_code, ir::problem>
+try_compile_riscv64(const ir::module &m, reloco::allocator_ref alloc, const riscv_options &options) noexcept {
+  for (const ir::function &f : m.functions()) {
+    if (const auto fine = ir::verify(m, f, alloc); !fine) {
+      return reloco::unexpected(fine.error());
+    }
+  }
+  const auto compile = [&](arch::riscv::distance d) noexcept {
+    return detail::try_generate_module<detail::rv::machine>(
+        m, alloc, arch::arch_id::riscv64, 16, arch::riscv::encoder(alloc, arch::riscv::width::w64, d),
+        [&](arch::riscv::encoder &e, const ir::function &f, reloco::span<const arch::riscv::label> functions,
+            machine_code &out) noexcept {
+          detail::rv::function_generator one(e, m, f, functions, options, out, alloc);
+          return one.try_generate();
+        });
+  };
+  // Branches reach 4 KiB, which is enough for most functions. Only if not, all get longer ones.
+  auto code = compile(arch::riscv::distance::near);
+  if (!code && code.error().code == reloco::error::out_of_range) {
+    return compile(arch::riscv::distance::far);
+  }
+  return code;
+}

@@ -23,6 +23,7 @@ foreach(variant header_only shared)
         test_arch.cpp
         test_codegen_aarch64.cpp
         test_codegen_allocation.cpp
+        test_codegen_riscv.cpp
         test_codegen_selection.cpp
         test_codegen_thumb.cpp
         test_codegen_x86_64.cpp
@@ -35,6 +36,7 @@ foreach(variant header_only shared)
         test_ir_text.cpp
         test_os_backend.cpp
         test_os_flat_memory.cpp
+        test_riscv_encoder.cpp
         test_thumb_encoder.cpp
         test_x86_64_encoder.cpp
     )

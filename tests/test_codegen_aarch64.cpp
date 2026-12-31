@@ -80,6 +80,8 @@ TEST_F(CodegenAarch64, Conversions) { microjit_test::check_conversions<aarch64>(
 TEST_F(CodegenAarch64, ManyBlockParameters) { microjit_test::check_many_block_parameters<aarch64>(); }
 TEST_F(CodegenAarch64, IgnoresGarbageAboveArguments) { microjit_test::check_garbage_above_arguments<aarch64>(); }
 TEST_F(CodegenAarch64, ManyArguments) { microjit_test::check_many_arguments<aarch64>(); }
+TEST_F(CodegenAarch64, LargeFrames) { microjit_test::check_large_frames<aarch64>(); }
+TEST_F(CodegenAarch64, Offsets) { microjit_test::check_offsets<aarch64>(); }
 TEST_F(CodegenAarch64, CallsKeepTheStackAlignedAndCutResults) { microjit_test::check_calls<aarch64>(); }
 TEST_F(CodegenAarch64, LongFunction) { microjit_test::check_long_function<aarch64>(); }
 TEST_F(CodegenAarch64, RandomPrograms) {

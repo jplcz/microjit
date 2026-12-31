@@ -70,7 +70,7 @@ struct machine {
   static constexpr reg work_2 = t32::work_2;
   static constexpr register_file homes = t32::homes;
   [[nodiscard]] static constexpr cond negate(cond c) noexcept { return arch::thumb::negate(c); }
-  [[nodiscard]] static constexpr selection_rules rules() noexcept { return what_instructions_do(); }
+  [[nodiscard]] static constexpr std::uint64_t held(type, std::uint64_t bits) noexcept { return bits; }
 };
 
 /** @brief The address of an external, in the code after the instruction that loads it. */
@@ -117,6 +117,8 @@ public:
 
 private:
   friend generator_base;
+
+  [[nodiscard]] static constexpr selection_rules rules() noexcept { return what_instructions_do(); }
 
   // --- Calling conventions ---
 
@@ -1210,7 +1212,7 @@ try_compile_thumb(const ir::module &m, reloco::allocator_ref alloc, const thumb_
   }
   const ir::module &words = lowered.value();
   return detail::try_generate_module<detail::t32::machine>(
-      words, alloc, arch::arch_id::thumb, 4,
+      words, alloc, arch::arch_id::thumb, 4, arch::thumb::encoder(alloc),
       [&](arch::thumb::encoder &e, const ir::function &f, reloco::span<const arch::thumb::label> functions,
           machine_code &out) noexcept {
         detail::t32::function_generator one(e, m, words, f, functions, options, out, alloc);

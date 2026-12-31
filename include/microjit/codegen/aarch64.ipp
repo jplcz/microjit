@@ -92,7 +92,7 @@ struct machine {
     }
     return t;
   }
-  [[nodiscard]] static constexpr selection_rules rules() noexcept { return what_instructions_do(); }
+  [[nodiscard]] static constexpr std::uint64_t held(type, std::uint64_t bits) noexcept { return bits; }
 };
 
 /** @brief The address of an external, in the code. */
@@ -112,6 +112,8 @@ public:
 
 private:
   friend generator_base;
+
+  [[nodiscard]] static constexpr selection_rules rules() noexcept { return what_instructions_do(); }
 
   // --- The frame. Above it are the registers that were pushed ---
 
@@ -1102,7 +1104,7 @@ try_compile_aarch64(const ir::module &m, reloco::allocator_ref alloc, const aarc
     }
   }
   return detail::try_generate_module<detail::a64::machine>(
-      m, alloc, arch::arch_id::aarch64, 16,
+      m, alloc, arch::arch_id::aarch64, 16, arch::aarch64::encoder(alloc),
       [&](arch::aarch64::encoder &e, const ir::function &f, reloco::span<const arch::aarch64::label> functions,
           machine_code &out) noexcept {
         detail::a64::function_generator one(e, m, f, functions, options, out, alloc);

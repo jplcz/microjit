@@ -16,12 +16,14 @@
 
 #include <microjit/arch/aarch64/encoder.hpp>
 #include <microjit/arch/arch.hpp>
+#include <microjit/arch/riscv/encoder.hpp>
 #include <microjit/arch/thumb/encoder.hpp>
 #include <microjit/arch/x86_64/encoder.hpp>
 #include <microjit/codegen/aarch64.hpp>
 #include <microjit/codegen/allocation.hpp>
 #include <microjit/codegen/generator.hpp>
 #include <microjit/codegen/machine_code.hpp>
+#include <microjit/codegen/riscv.hpp>
 #include <microjit/codegen/selection.hpp>
 #include <microjit/codegen/thumb.hpp>
 #include <microjit/codegen/x86_64.hpp>

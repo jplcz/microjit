@@ -22,6 +22,7 @@
 #endif
 
 #include <reloco/default_allocator.hpp>
+#include <reloco/span.hpp>
 #include <reloco/string_view.hpp>
 
 #include <gtest/gtest.h>
@@ -259,7 +260,7 @@ ir::int_with_flag call_with_flag(const compiled<Target> &c, const std::string &n
 }
 
 // Every operation with a flag, and every comparison: as a number, for `select`, and to branch.
-template <class Target> void check_flags_at_the_edges() {
+template <class Target> void check_flags_at_the_edges(const typename Target::options &options = {}) {
   const std::vector<std::string> flags{"sadd_overflow", "ssub_overflow", "smul_overflow",
                                        "umul_overflow", "add_carry",     "sub_borrow"};
   const std::vector<std::string> conditions{"eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge"};
@@ -270,6 +271,8 @@ template <class Target> void check_flags_at_the_edges() {
     const std::string parameters = "(%a: " + name + ", %b: " + name + ", %c: i1) -> (i64, i64) { ^e: ";
     const std::string value = t == ir::type::i64 ? std::string("%r") : std::string("%v");
     const std::string widen = t == ir::type::i64 ? std::string() : std::string(" %v = zext.i64 %r");
+    const std::string pick =
+        t == ir::type::i64 ? std::string(" ret %d, 0") : std::string(" %w = zext.i64 %d ret %w, 0");
     // With a variable as the second operand, and with each constant.
     for (std::size_t k = 0; k <= edges.size(); ++k) {
       const bool constant = k < edges.size();
@@ -284,13 +287,17 @@ template <class Target> void check_flags_at_the_edges() {
         const std::string compares = "%r = icmp." + op + "." + name + " %a, " + b;
         text += "func host @" + op + suffix + parameters + compares;
         text += " %s = select.i64 %r, 1, 77 %f = zext.i64 %r ret %s, %f }\n";
+        text += "func host @pick_" + op + suffix + parameters + compares;
+        text += " %d = select." + name + " %r, %a, " + b + pick + " }\n";
+        text += "func host @other_" + op + suffix + parameters + compares;
+        text += " %d = select." + name + " %r, " + b + ", %a" + pick + " }\n";
         text += "func host @br_" + op + suffix + parameters + compares;
         text += " br_if %r, ^x, ^y ^x: ret 1, 1 ^y: ret 77, 0 }\n";
         text += "func host @opposite_" + op + suffix + parameters + compares;
         text += " br_if %r, ^x(1), ^y ^y: ret 77, 0 ^x(%k: i64): ret %k, 1 }\n";
       }
     }
-    const compiled<Target> c(text);
+    const compiled<Target> c(text, options);
     for (const std::uint64_t a : edges) {
       for (std::size_t k = 0; k < edges.size(); ++k) {
         const std::uint64_t b = edges.at(k);
@@ -308,6 +315,10 @@ template <class Target> void check_flags_at_the_edges() {
           }
           for (std::size_t i = 0; i < conditions.size(); ++i) {
             const bool expected = ir::eval(static_cast<ir::int_cond>(i), t, a, b);
+            EXPECT_EQ(call_with_flag(c, "pick_" + conditions.at(i) + suffix, a, b, false).value, expected ? a : b)
+                << conditions.at(i) << of;
+            EXPECT_EQ(call_with_flag(c, "other_" + conditions.at(i) + suffix, a, b, false).value, expected ? b : a)
+                << conditions.at(i) << of;
             for (const std::string &op : {conditions.at(i), "br_" + conditions.at(i), "opposite_" + conditions.at(i)}) {
               const ir::int_with_flag r = call_with_flag(c, op + suffix, a, b, false);
               EXPECT_EQ(r.flag, expected) << op << of;
@@ -321,7 +332,7 @@ template <class Target> void check_flags_at_the_edges() {
 }
 
 // Every conversion, and offsets of pointers with a sign.
-template <class Target> void check_conversions() {
+template <class Target> void check_conversions(const typename Target::options &options = {}) {
   const std::vector<ir::type> types{ir::type::i1, ir::type::i8, ir::type::i16, ir::type::i32, ir::type::i64};
   const std::vector<std::string> conversions{"zext", "sext", "trunc"};
   std::string text = "profile kernel.1\n";
@@ -338,14 +349,16 @@ template <class Target> void check_conversions() {
         }
       }
     }
-    text += "func host @add_" + a + "(%p: ptr, %a: " + a + ") -> ptr { ^e: %r = ptradd_s %p, %a ret %r }\n";
-    for (const std::uint64_t each : edges_of(from)) {
-      const std::string n = std::to_string(each);
-      text +=
-          "func host @add_" + a + "_" + n + "(%p: ptr) -> ptr { ^e: %r = ptradd_s %p, " + a + " " + n + " ret %r }\n";
+    for (const std::string &op : {std::string("ptradd"), std::string("ptradd_s")}) {
+      text += "func host @" + op + "_" + a + "(%p: ptr, %a: " + a + ") -> ptr { ^e: %r = " + op + " %p, %a ret %r }\n";
+      for (const std::uint64_t each : edges_of(from)) {
+        const std::string n = std::to_string(each);
+        text += "func host @" + op + "_" + a + "_" + n + "(%p: ptr) -> ptr { ^e: %r = " + op + " %p, " + a + " " + n +
+                " ret %r }\n";
+      }
     }
   }
-  const compiled<Target> c(text);
+  const compiled<Target> c(text, options);
   using full = std::uint64_t;
   for (const ir::type from : types) {
     const std::string name = "i" + std::to_string(ir::integer_bits(from));
@@ -361,11 +374,13 @@ template <class Target> void check_conversions() {
           }
         }
       }
-      const std::string adds = "add_" + name;
-      const std::string adds_constant = adds + "_" + std::to_string(a);
-      const full sum = 0x100000000U + ir::eval_sext(from, ir::type::i64, a);
-      EXPECT_EQ(c.template function<full(full, full)>(adds)(0x100000000U, a), sum) << name << " " << a;
-      EXPECT_EQ(c.template function<full(full)>(adds_constant)(0x100000000U), sum) << name << " " << a;
+      for (const std::string &op : {std::string("ptradd"), std::string("ptradd_s")}) {
+        const std::string adds = op + "_" + name;
+        const std::string adds_constant = adds + "_" + std::to_string(a);
+        const full sum = 0x100000000U + (op == "ptradd" ? a : ir::eval_sext(from, ir::type::i64, a));
+        EXPECT_EQ(c.template function<full(full, full)>(adds)(0x100000000U, a), sum) << adds << " " << a;
+        EXPECT_EQ(c.template function<full(full)>(adds_constant)(0x100000000U), sum) << adds << " " << a;
+      }
     }
   }
 }
@@ -448,6 +463,64 @@ template <class Target> void check_many_arguments() {
   using full = std::uint64_t;
   const auto f = c.template function<full(full, full, full, full, full, full, full, full, full, full, full, full)>("f");
   EXPECT_EQ(f(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12), 0xBA987654321CU);
+}
+
+// More values at once than fit a frame that every instruction reaches.
+template <class Target> void check_large_frames() {
+  for (const int count : {200, 253, 256, 300, 600}) {
+    std::string text = "profile kernel.1\nexternal @mix(i32, i64) -> i64\nfunc host @f(%a: i64) -> i64 {\n^e:\n";
+    std::string sums = "%s0 = add.i64 %c, 0\n";
+    std::uint64_t expected = mix(1, 5);
+    for (int i = 0; i < count; ++i) {
+      const std::string n = std::to_string(i);
+      text += "%x" + n + " = mul.i64 %a, " + std::to_string(i + 3) + "\n";
+      sums +=
+          "%m" + n + " = mul.i64 %s" + n + ", 3 %s" + std::to_string(i + 1) + " = add.i64 %m" + n + ", %x" + n + "\n";
+      expected = expected * 3U + 5U * (static_cast<std::uint64_t>(i) + 3U);
+    }
+    text += "%c = call @mix(1, %a)\n" + sums + "ret %s" + std::to_string(count) + " }";
+    const compiled<Target> c(text);
+    EXPECT_EQ(c.template function<std::uint64_t(std::uint64_t)>("f")(5), expected) << count;
+  }
+}
+
+// Offsets on both sides of what instructions reach, in every size.
+template <class Target> void check_offsets() {
+  constexpr int middle = 100000;
+  const std::vector<int> offsets{0,     1,     8,     255,   256,   2040,  2047,   2048,  2049, 4095,
+                                 4096,  6144,  32760, 32768, 65535, 90000, -1,     -255,  -256, -257,
+                                 -2048, -2049, -4095, -4096, -4097, -6144, -65536, -90000};
+  for (const ir::type t : {ir::type::i8, ir::type::i16, ir::type::i32, ir::type::i64}) {
+    const std::string name = "i" + std::to_string(ir::integer_bits(t));
+    const std::uint64_t mask = ~std::uint64_t{0} >> (64U - ir::integer_bits(t));
+    std::string text = "profile kernel.1\nregion @mem\n";
+    for (const int offset : offsets) {
+      const std::string at = "%p + " + std::to_string(offset);
+      const std::string n = "_" + std::to_string(offset + middle);
+      text += "func host @load" + n + "(%p: ptr) -> " + name + " { ^e: %r = load." + name + " @mem, " + at +
+              ", le ret %r }\n";
+      text += "func host @store" + n + "(%p: ptr, %v: " + name + ") { ^e: store." + name + " @mem, %v, " + at +
+              ", le ret }\n";
+    }
+    const compiled<Target> c(text);
+    std::vector<unsigned char> bytes(2U * static_cast<std::size_t>(middle));
+    const reloco::span<unsigned char> all(bytes);
+    std::uint64_t value = 0x9E3779B97F4A7C15U;
+    for (const int offset : offsets) {
+      const std::string n = "_" + std::to_string(offset + middle);
+      const std::string store = "store" + n;
+      const std::string load = "load" + n;
+      value = value * 3U + 1U;
+      void *const p = all.subspan(static_cast<std::size_t>(middle)).data();
+      c.template function<void(void *, std::uint64_t)>(store)(p, value & mask);
+      EXPECT_EQ(c.template function<std::uint64_t(void *)>(load)(p) & mask, value & mask) << name << " " << offset;
+      std::uint64_t found = 0;
+      for (unsigned i = 0; i < ir::integer_bits(t) / 8U; ++i) {
+        found |= std::uint64_t{bytes.at(static_cast<std::size_t>(middle + offset) + i)} << 8U * i;
+      }
+      EXPECT_EQ(found, value & mask) << name << " " << offset;
+    }
+  }
 }
 
 // With each number of registers to save and of words in the frame.

@@ -10,12 +10,13 @@
  *
  * `generator_base<Derived, Machine>` generates one function. @p Machine has the types `encoder`, `reg`, `label`, `word`
  * (an unsigned integer of the size of a register) and `truth` (something to test in a conditional jump), with
- * `negate(truth)`, `rules()`, and the registers `homes` for values and `work_2`, which only cycles of moves use.
+ * `negate(truth)`, `held(type, bits)`, which gives what a register holds for a constant, and the registers `homes` for
+ * values and `work_2`, which only cycles of moves use.
  *
- * @p Derived has, as far as they are named here: `copy(place, place)`, `copy(reg, place)`, `condition(value)`,
- * `jump_if(truth, label)`, `instruction(in)`, `lay_out_frame()`, `prologue()`, `finish()`, `note_site(n)`,
- * `jump_unless_site(n, label)`, `between_instructions()`, which may put data into the code if it jumps over it and
- * changes nothing, and `after_jump()`, which may put it there.
+ * @p Derived has, as far as they are named here: `rules()`, `copy(place, place)`, `copy(reg, place)`,
+ * `condition(value)`, `jump_if(truth, label)`, `instruction(in)`, `lay_out_frame()`, `prologue()`, `finish()`,
+ * `note_site(n)`, `jump_unless_site(n, label)`, `between_instructions()`, which may put data into the code if it jumps
+ * over it and changes nothing, and `after_jump()`, which may put it there.
  */
 
 #include <microjit/codegen/allocation.hpp>
@@ -71,7 +72,8 @@ public:
 
   /** @brief Once. */
   [[nodiscard]] reloco::expected<void, ir::problem> try_generate() noexcept {
-    const auto selected = chosen_.try_compute(f_, Machine::rules());
+    const selection_rules wanted = self().rules();
+    const auto selected = chosen_.try_compute(f_, wanted);
     check(selected);
     if (!failed_) {
       const auto computed = homes_.try_compute(f_, chosen_, Machine::homes);
@@ -153,8 +155,8 @@ protected:
   [[nodiscard]] static constexpr place number(word_type n) noexcept {
     return place{place::kind::constant, reg{}, 0, n};
   }
-  [[nodiscard]] static constexpr std::int32_t bytes(std::size_t words) noexcept {
-    return static_cast<std::int32_t>(words * sizeof(word_type));
+  [[nodiscard]] std::int32_t bytes(std::size_t words) const noexcept {
+    return static_cast<std::int32_t>(words * word_bytes_);
   }
   /** @brief Values on their way to and from slow blocks. */
   [[nodiscard]] place passed(std::size_t i) const noexcept { return on_stack(bytes(passed_at_ + i)); }
@@ -201,7 +203,7 @@ protected:
     }
     const ir::value_info info = f_.values()[v];
     if (info.kind == ir::value_kind::constant) {
-      return number(static_cast<word_type>(f_.constants()[info.definition]));
+      return number(static_cast<word_type>(Machine::held(info.of, f_.constants()[info.definition])));
     }
     const location l = homes_.home(ir::value{v});
     return l.where == location::kind::reg ? in_register(static_cast<reg>(l.index)) : slot(l.index);
@@ -485,6 +487,7 @@ protected:
   machine_code &out_;
   selection chosen_;
   allocation homes_;
+  std::size_t word_bytes_ = sizeof(word_type); ///< Of the stack.
   bool failed_ = false;
 
 private:
@@ -506,15 +509,15 @@ private:
 /**
  * @brief The code of all functions, one after another, each at a multiple of @p alignment.
  *
+ * @p e is an empty encoder. `out_of_range` if something in a function is too far away for its instructions.
  * `generate(e, f, functions, out)` puts @p f at the end of @p e; `functions` has a label for every symbol.
  */
 template <class Machine, class Generate>
 [[nodiscard]] reloco::expected<machine_code, ir::problem>
 try_generate_module(const ir::module &m, reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, arch::arch_id target,
-                    std::size_t alignment, const Generate &generate) noexcept {
+                    std::size_t alignment, typename Machine::encoder e, const Generate &generate) noexcept {
   const ir::problem no_memory{reloco::error::allocation_failed, "out of memory"};
   machine_code out(alloc, target);
-  typename Machine::encoder e(alloc);
   reloco::vector<typename Machine::label> functions(alloc);
   for (std::size_t i = 0; i < m.symbols().size(); ++i) {
     const typename Machine::label l = e.new_label();
@@ -536,8 +539,7 @@ try_generate_module(const ir::module &m, reloco::allocator_ref alloc RELOCO_LIFE
     if (finished.error() == reloco::error::allocation_failed) {
       return reloco::unexpected(no_memory);
     }
-    return reloco::unexpected(
-        ir::problem{reloco::error::unsupported_operation, "a function is too long for its jumps"});
+    return reloco::unexpected(ir::problem{reloco::error::out_of_range, "a function is too long for its jumps"});
   }
   for (std::size_t i = 0; i < functions.size(); ++i) {
     const bool external = m.symbols()[i].kind == ir::symbol_kind::external;

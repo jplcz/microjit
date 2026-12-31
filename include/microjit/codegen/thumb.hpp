@@ -58,8 +58,8 @@ struct thumb_options {
 /**
  * @brief Generates code for all functions of @p m, each of which is verified first.
  *
- * `unsupported_operation` if a function needs more stack than allowed or breaks a rule above. The result does not refer
- * to @p m.
+ * `unsupported_operation` if a function needs more stack than allowed or breaks a rule above, and `out_of_range` if one
+ * is too long for its jumps. The result does not refer to @p m.
  */
 [[nodiscard]] MICROJIT_API reloco::expected<machine_code, ir::problem>
 try_compile_thumb(const ir::module &m, reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND,
