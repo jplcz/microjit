@@ -17,7 +17,6 @@
 
 #include <reloco/allocator.hpp>
 #include <reloco/array.hpp>
-#include <reloco/default_allocator.hpp>
 #include <reloco/lifetime.hpp>
 #include <reloco/span.hpp>
 #include <reloco/string_view.hpp>
@@ -171,10 +170,6 @@ void check(const program &p, const traits::context_type &context, bool optimize,
 }
 
 } // namespace
-
-// reloco's containers pass this on to elements that would allocate, even if they were given an allocator. None here
-// does, so this is a handle without an allocator.
-reloco::allocator_ref reloco::reloco_global_alloc::default_allocator() noexcept { return {}; }
 
 extern "C" RELOCO_UNSAFE_ATTR(
     "the only definition; startup.c calls it once, after preparing memory") void firmware_main() noexcept {

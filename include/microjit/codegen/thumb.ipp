@@ -24,8 +24,6 @@ using arch::thumb::shifted;
 using ir::opcode;
 using ir::type;
 
-inline constexpr std::uint32_t none = ir::handle<void>::none;
-
 // These are never the home of a value: every instruction may use them. Moves only use the first two.
 inline constexpr reg work = reg::r12;
 inline constexpr reg work_2 = reg::lr;
@@ -62,50 +60,17 @@ inline constexpr std::uint32_t passed_in_registers = 4;
   }
 }
 
-/** @brief Where the bits of a value are: a register, a word at sp + `offset`, or a constant. */
-struct place {
-  enum class kind : std::uint8_t { reg, stack, constant };
-  kind where = kind::constant;
-  reg in = reg::r0;
-  std::int32_t offset = 0;
-  std::uint32_t bits = 0;
-
-  [[nodiscard]] bool is(reg r) const noexcept { return where == kind::reg && in == r; }
-  [[nodiscard]] bool is_constant() const noexcept { return where == kind::constant; }
-  [[nodiscard]] bool same(const place &o) const noexcept {
-    return where == o.where && where != kind::constant && (where == kind::reg ? in == o.in : offset == o.offset);
-  }
-};
-
-[[nodiscard]] constexpr place in_register(reg r) noexcept { return place{place::kind::reg, r, 0, 0}; }
-[[nodiscard]] constexpr place on_stack(std::int32_t offset) noexcept {
-  return place{place::kind::stack, reg::r0, offset, 0};
-}
-[[nodiscard]] constexpr place number(std::uint32_t n) noexcept { return place{place::kind::constant, reg::r0, 0, n}; }
-
-struct move {
-  place to{};
-  place from{};
-};
-
-/** @brief Code to generate later, away from the path that is usually taken. */
-struct stub {
-  enum class kind : std::uint8_t {
-    leave,  ///< Passes the arguments of a target, and jumps there.
-    detour, ///< The same for a slow block, which is to come back.
-  };
-  kind what = kind::leave;
-  label from{};
-  std::uint32_t instruction = 0;
-  std::uint32_t target = 0; ///< Which operand the target starts with.
-  std::uint32_t site = 0;   ///< For `detour`.
-};
-
-/** @brief A place that a slow block comes back to. */
-struct site {
-  label back{};
-  std::uint32_t instruction = 0;
-  std::uint32_t next = none; ///< Another one of the same block.
+/** @brief See `generator.hpp`. */
+struct machine {
+  using encoder = t32::encoder;
+  using reg = t32::reg;
+  using label = t32::label;
+  using truth = cond;
+  using word = std::uint32_t;
+  static constexpr reg work_2 = t32::work_2;
+  static constexpr register_file homes = t32::homes;
+  [[nodiscard]] static constexpr cond negate(cond c) noexcept { return arch::thumb::negate(c); }
+  [[nodiscard]] static constexpr selection_rules rules() noexcept { return what_instructions_do(); }
 };
 
 /** @brief The address of an external, in the code after the instruction that loads it. */
@@ -140,54 +105,18 @@ private:
 };
 
 /** @brief Generates the code of one function. */
-class RELOCO_OWNER function_generator {
+class RELOCO_OWNER function_generator : public generator_base<function_generator, machine> {
 public:
   /** @p before is the module with `i64`, and @p m what it has become. */
   function_generator(encoder &e RELOCO_LIFETIMEBOUND, const ir::module &before RELOCO_LIFETIMEBOUND,
                      const ir::module &m RELOCO_LIFETIMEBOUND, const ir::function &f RELOCO_LIFETIMEBOUND,
                      reloco::span<const label> functions RELOCO_LIFETIMEBOUND, const thumb_options &options,
                      machine_code &out RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept
-      : e_(e), before_(before), m_(m), f_(f), functions_(functions), options_(options), out_(out), chosen_(alloc),
-        homes_(alloc), blocks_(alloc), moves_(alloc), stubs_(alloc), sites_(alloc), first_site_(alloc),
+      : generator_base(e, m, f, out, alloc), before_(before), functions_(functions), options_(options),
         literals_(alloc), words_(alloc) {}
 
-  [[nodiscard]] reloco::expected<void, ir::problem> try_generate() noexcept {
-    const auto selected = chosen_.try_compute(f_, what_instructions_do());
-    check(selected);
-    if (!failed_) {
-      const auto computed = homes_.try_compute(f_, chosen_, homes);
-      check(computed);
-    }
-    if (!failed_) {
-      lay_out_frame();
-    }
-    if (!failed_) {
-      position(source_position::unknown);
-      prologue();
-      all_blocks();
-      put_literals();
-    }
-    if (failed_) {
-      return reloco::unexpected(problem_);
-    }
-    return {};
-  }
-
 private:
-  // --- Errors ---
-
-  void fail(reloco::error code, const char *RELOCO_STATIC_STR message) noexcept {
-    if (!failed_) {
-      failed_ = true;
-      problem_ = ir::problem{code, message, block_, at_};
-    }
-  }
-  void refuse(const char *RELOCO_STATIC_STR message) noexcept { fail(reloco::error::unsupported_operation, message); }
-  void check(const reloco::result<void> &r) noexcept {
-    if (!r) {
-      fail(r.error(), "out of memory");
-    }
-  }
+  friend generator_base;
 
   // --- Calling conventions ---
 
@@ -247,18 +176,9 @@ private:
     return count > passed_in_registers ? count - passed_in_registers : 0U;
   }
 
-  // --- The stack: from sp up, arguments for calls and structs of results, passed values, saved registers, a word for
-  // the number of a site, the address for the results, slots, and the registers that were pushed ---
+  // --- The frame. Above it are the registers that were pushed ---
 
-  [[nodiscard]] static constexpr std::int32_t bytes(std::size_t words) noexcept {
-    return static_cast<std::int32_t>(words * 4U);
-  }
-  /** @brief Values on their way to and from slow blocks. */
-  [[nodiscard]] place passed(std::size_t i) const noexcept { return on_stack(bytes(passed_at_ + i)); }
-  [[nodiscard]] place saved(std::size_t i) const noexcept { return on_stack(bytes(saved_at_ + i)); }
-  [[nodiscard]] place slot(std::size_t i) const noexcept { return on_stack(bytes(slots_at_ + i)); }
-  [[nodiscard]] place result_address() const noexcept { return on_stack(bytes(result_address_at_)); }
-  [[nodiscard]] std::int32_t site_number() const noexcept { return saved(12).offset; }
+  [[nodiscard]] place result_address() const noexcept { return own_word(0); }
   /** @brief The arguments that this function was given on the stack. */
   [[nodiscard]] place incoming(std::size_t i) const noexcept { return on_stack(frame_ + bytes(pushed_ + i)); }
   /** @brief The word @p i of the arguments that this function was given. */
@@ -266,47 +186,23 @@ private:
     return i < passed_in_registers ? in_register(static_cast<reg>(i)) : incoming(i - passed_in_registers);
   }
 
-  /** @brief Values that are moved in two steps, through the frame. */
-  [[nodiscard]] static constexpr std::size_t if_many(std::size_t count) noexcept {
-    return count > most_direct ? count : 0U;
-  }
-  [[nodiscard]] static constexpr std::size_t largest(std::size_t a, std::size_t b) noexcept { return a < b ? b : a; }
-
   void lay_out_frame() noexcept {
     std::size_t outgoing = 0;
-    std::size_t passing = 0;
-    bool has_slow = false;
-    for (const ir::block_info &b : f_.blocks()) {
-      const bool slow = b.kind == ir::block_kind::slow;
-      has_slow = has_slow || slow;
-      passing = largest(passing, slow ? largest(b.shape.parameter_count, b.shape.result_count)
-                                      : if_many(b.shape.parameter_count));
-    }
     for (const ir::instruction &in : f_.instructions()) {
-      if (in.op != opcode::call && in.op != opcode::tail_call) {
-        continue;
-      }
-      passing = largest(passing, if_many(in.operand_count));
-      if (in.op == opcode::tail_call) {
-        continue; // its arguments go where those of this function are
+      if (in.op != opcode::call) {
+        continue; // the arguments of a tail call go where those of this function are
       }
       const ir::symbol callee{word(in, 0)};
       const std::uint32_t arguments = words_on_stack(place_arguments(callee));
       const std::uint32_t results = returns_struct(callee) ? place_results(callee) : 0U;
-      outgoing = largest(outgoing, std::size_t{arguments} + arguments % 2U + results);
+      const std::size_t needed = std::size_t{arguments} + arguments % 2U + results;
+      outgoing = outgoing < needed ? needed : outgoing;
     }
     outgoing += outgoing % 2U;
-    passed_at_ = outgoing;
-    saved_at_ = passed_at_ + passing;
-    result_address_at_ = saved_at_ + (has_slow ? 13U : 0U); // 12 registers and the number of a site
-    slots_at_ = result_address_at_ + (returns_struct(f_.self()) ? 1U : 0U);
-    std::size_t size = slots_at_ + homes_.slots();
+    std::size_t size = arrange_stack(outgoing, returns_struct(f_.self()) ? 1U : 0U);
     kept_ = reg_list{static_cast<std::uint16_t>(homes_.used() & homes.kept)};
-    pushed_ = 1; // lr, which is a register to work with
-    for (std::uint32_t left = kept_.bits; left != 0U; left &= left - 1U) {
-      ++pushed_;
-    }
-    size += (size + pushed_) % 2U; // always a multiple of 8 bytes
+    pushed_ = count_ones(kept_.bits) + std::size_t{1}; // lr too, which is a register to work with
+    size += (size + pushed_) % 2U;                     // always a multiple of 8 bytes
     if (size > options_.most_frame / 4U || size > 768U) {
       refuse("the function needs more stack than allowed");
       return;
@@ -362,26 +258,6 @@ private:
   }
 
   // --- Values ---
-
-  /** @brief Where @p v is. If it is absorbed, it must be a `zext`, which is where its operand is. */
-  [[nodiscard]] place home(std::uint32_t v) const noexcept {
-    for (auto inner = chosen_.absorbed(f_, v); inner; inner = chosen_.absorbed(f_, v)) {
-      v = word(inner.value(), 0);
-    }
-    const ir::value_info info = f_.values()[v];
-    if (info.kind == ir::value_kind::constant) {
-      return number(static_cast<std::uint32_t>(f_.constants()[info.definition]));
-    }
-    const location l = homes_.home(ir::value{v});
-    return l.where == location::kind::reg ? in_register(static_cast<reg>(l.index)) : slot(l.index);
-  }
-  [[nodiscard]] std::uint32_t word(const ir::instruction &in, std::size_t i) const noexcept {
-    return f_.operands(in)[i];
-  }
-  [[nodiscard]] place operand(const ir::instruction &in, std::size_t i) const noexcept { return home(word(in, i)); }
-  [[nodiscard]] place result(const ir::instruction &in, std::uint32_t i = 0) const noexcept {
-    return home(in.first_result + i);
-  }
 
   void copy(reg to, const place &from, flags f = flags::any) noexcept {
     if (from.where == place::kind::constant) {
@@ -456,72 +332,6 @@ private:
     }
     extend_sign(t, other, r);
     return other;
-  }
-
-  // --- Moves that happen at once ---
-
-  static constexpr std::size_t most_direct = 32; ///< More are moved in two steps, as that takes linear time.
-
-  void add_move(const place &to, const place &from) noexcept {
-    if (!to.same(from)) {
-      const auto added = moves_.try_push_back(move{to, from});
-      check(added);
-    }
-  }
-  [[nodiscard]] bool is_needed(std::size_t except, const place &p) const noexcept {
-    for (std::size_t i = 0; i < moves_.size(); ++i) {
-      if (i != except && moves_[i].from.same(p)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /** @brief All of `moves_`, as if every source was read before the first destination is written. */
-  void do_moves() noexcept {
-    if (moves_.size() > most_direct) {
-      for (std::size_t i = 0; i < moves_.size(); ++i) {
-        if (!moves_[i].from.is_constant()) {
-          const place from = moves_[i].from;
-          jump_over_literals();
-          copy(passed(i), from);
-          moves_[i].from = passed(i);
-        }
-      }
-      for (std::size_t i = 0; i < moves_.size(); ++i) {
-        const move one = moves_[i];
-        jump_over_literals();
-        copy(one.to, one.from);
-      }
-      moves_.clear();
-      return;
-    }
-    while (!moves_.empty() && !failed_) {
-      bool progress = false;
-      for (std::size_t i = 0; i < moves_.size();) {
-        const move one = moves_[i];
-        if (is_needed(i, one.to)) {
-          ++i;
-          continue;
-        }
-        copy(one.to, one.from);
-        moves_[i] = moves_[moves_.size() - 1U];
-        const auto removed = moves_.try_pop_back();
-        check(removed);
-        progress = true;
-      }
-      if (!progress) {
-        // Every destination is still to be read. One is read from a copy instead; its whole circle ends before the
-        // next.
-        const place first = moves_[0].to;
-        copy(work_2, first);
-        for (move &each : moves_) {
-          if (each.from.same(first)) {
-            each.from = in_register(work_2);
-          }
-        }
-      }
-    }
   }
 
   // --- Integers ---
@@ -1088,11 +898,6 @@ private:
     copy(to, in_register(x));
   }
 
-  /** @brief The operand @p i of @p in is absorbed, and made by @p op. */
-  [[nodiscard]] bool takes(const ir::instruction &in, std::size_t i, opcode op) const noexcept {
-    const reloco::optional<ir::instruction> inner = chosen_.absorbed(f_, word(in, i));
-    return inner && inner.value().op == op;
-  }
   /** @brief @p v, which may be an absorbed shift to the left, or anything else. */
   [[nodiscard]] shifted shifted_operand(std::uint32_t v, reg other) noexcept {
     shifted s;
@@ -1189,146 +994,17 @@ private:
     }
   }
 
-  // --- Slow blocks ---
+  // --- What generator_base asks for ---
 
-  /** @brief Goes to a slow block if @p c does not hold; the label is where that comes back to. */
-  [[nodiscard]] label detour_unless(cond c, std::uint32_t target) noexcept {
-    const std::uint32_t to = word(f_.instructions()[at_], target);
-    stub s;
-    s.what = stub::kind::detour;
-    s.from = e_.new_label();
-    s.instruction = at_;
-    s.target = target;
-    s.site = static_cast<std::uint32_t>(sites_.size());
-    const site back{e_.new_label(), at_, first_site_[to]};
-    first_site_[to] = s.site;
-    const auto kept = sites_.try_push_back(back);
-    check(kept);
-    const auto added = stubs_.try_push_back(s);
-    check(added);
-    e_.jump_if(arch::thumb::negate(c), s.from);
-    return back.back;
+  void jump_if(cond c, label l) noexcept { e_.jump_if(c, l); }
+  void note_site(std::uint32_t which) noexcept {
+    e_.move_immediate(work, which, flags::any);
+    e_.store(access::w32, work, reg::sp, site_number());
   }
-
-  void detour(const ir::instruction &in) noexcept {
-    const cond c = condition(word(in, 0));
-    const label back = detour_unless(c, 2);
-    copy(result(in), operand(in, 1));
-    e_.bind(back);
-  }
-
-  /** @brief Saves what the slow block @p b changes, and takes its arguments. */
-  void enter_slow(std::uint32_t b) noexcept {
-    for (std::uint32_t left = homes_.changed_by(b); left != 0U; left &= left - 1U) {
-      const unsigned r = reloco::trailing_zeros(left);
-      copy(saved(r), in_register(static_cast<reg>(r)));
-    }
-    const ir::block_info &info = f_.blocks()[b];
-    for (std::uint32_t i = 0; i < info.shape.parameter_count; ++i) {
-      jump_over_literals();
-      copy(home(info.first_parameter + i), passed(i));
-    }
-  }
-
-  void resume(const ir::instruction &in) noexcept {
-    for (std::uint32_t i = 0; i < in.operand_count; ++i) {
-      jump_over_literals();
-      copy(passed(i), operand(in, i));
-    }
-    for (std::uint32_t left = homes_.changed_by(in.parent); left != 0U; left &= left - 1U) {
-      const unsigned r = reloco::trailing_zeros(left);
-      copy(static_cast<reg>(r), saved(r));
-    }
-    if (first_site_[in.parent] == none) {
-      e_.trap(); // nothing leads here
-    }
-    for (std::uint32_t s = first_site_[in.parent]; s != none; s = sites_[s].next) {
-      const site to = sites_[s];
-      const label another = e_.new_label();
-      if (to.next != none) {
-        e_.load(access::w32, work, reg::sp, site_number());
-        compare_with(work, number(s), work_2);
-        e_.jump_if(cond::not_equal, another);
-      }
-      const ir::instruction &from = f_.instructions()[to.instruction];
-      for (std::uint32_t i = 0; i < from.result_count; ++i) {
-        copy(result(from, i), passed(i));
-      }
-      e_.jump(to.back);
-      literals_if_far();
-      e_.bind(another);
-    }
-  }
-
-  // --- Control ---
-
-  /** @brief Moves for the arguments of the target that starts with the operand @p at. */
-  void pass_arguments(const ir::instruction &in, std::uint32_t at) noexcept {
-    const ir::block_info &to = f_.blocks()[word(in, at)];
-    for (std::uint32_t i = 0; i < to.shape.parameter_count; ++i) {
-      add_move(home(to.first_parameter + i), operand(in, std::size_t{at} + 2U + i));
-    }
-  }
-  [[nodiscard]] bool needs_moves(const ir::instruction &in, std::uint32_t at) noexcept {
-    pass_arguments(in, at);
-    const bool some = !moves_.empty();
-    moves_.clear();
-    return some;
-  }
-  void go_to(const ir::instruction &in, std::uint32_t at) noexcept {
-    pass_arguments(in, at);
-    do_moves();
-    if (word(in, at) != next_block_) {
-      e_.jump(blocks_[word(in, at)]);
-    }
-  }
-  /** @brief Jumps to a target if @p c holds, through a stub if that needs moves. */
-  void go_to_if(cond c, const ir::instruction &in, std::uint32_t at) noexcept {
-    if (!needs_moves(in, at)) {
-      e_.jump_if(c, blocks_[word(in, at)]);
-      return;
-    }
-    stub s;
-    s.from = e_.new_label();
-    s.instruction = at_;
-    s.target = at;
-    const auto added = stubs_.try_push_back(s);
-    check(added);
-    e_.jump_if(c, s.from);
-  }
-  void branch(const ir::instruction &in) noexcept {
-    const cond c = condition(word(in, 0));
-    const std::uint32_t otherwise = word(in, 2) + 3U;
-    // The way that needs no moves, or is not next, is the jump.
-    const bool invert = word(in, 1) == next_block_ || (needs_moves(in, 1) && !needs_moves(in, otherwise));
-    go_to_if(invert ? arch::thumb::negate(c) : c, in, invert ? otherwise : 1U);
-    go_to(in, invert ? 1U : otherwise);
-  }
-
-  void emit_stubs() noexcept {
-    if (!stubs_.empty()) {
-      position(source_position::unknown);
-    }
-    for (std::size_t each = 0; each < stubs_.size() && !failed_; ++each) {
-      const stub s = stubs_[each];
-      const ir::instruction in = f_.instructions()[s.instruction];
-      e_.bind(s.from);
-      if (s.what == stub::kind::leave) {
-        pass_arguments(in, s.target);
-        do_moves();
-      } else {
-        const std::uint32_t count = word(in, std::size_t{s.target} + 1U);
-        for (std::uint32_t i = 0; i < count; ++i) {
-          jump_over_literals();
-          copy(passed(i), operand(in, std::size_t{s.target} + 2U + i));
-        }
-        e_.move_immediate(work, s.site, flags::any);
-        e_.store(access::w32, work, reg::sp, site_number());
-      }
-      e_.jump(blocks_[word(in, s.target)]);
-      literals_if_far();
-    }
-    stubs_.clear();
+  void jump_unless_site(std::uint32_t which, label l) noexcept {
+    e_.load(access::w32, work, reg::sp, site_number());
+    compare_with(work, number(which), work_2);
+    e_.jump_if(cond::not_equal, l);
   }
 
   // --- Calls ---
@@ -1407,7 +1083,7 @@ private:
     if (returns_struct(f_.self())) {
       copy(work_2, result_address());
       for (std::uint32_t i = 0; i < in.operand_count && !failed_; ++i) {
-        jump_over_literals();
+        between_instructions();
         const reg r = in_some_register(operand(in, i), work);
         e_.store(access::w32, r, work_2, bytes(words_[i]));
       }
@@ -1425,6 +1101,7 @@ private:
 
   // --- Addresses of externals, after the code that needs them ---
 
+  void finish() noexcept { put_literals(); }
   void put_literals() noexcept {
     if (literals_.empty()) {
       return;
@@ -1440,13 +1117,13 @@ private:
     literals_.clear();
   }
   /** @brief Where control does not get: they can be here, before the first is too far away. */
-  void literals_if_far() noexcept {
+  void after_jump() noexcept {
     if (!literals_.empty() && e_.size() - first_literal_ > 1024U) {
       put_literals();
     }
   }
   /** @brief The same in the middle of a block, or of many moves. Leaves the flags alone. */
-  void jump_over_literals() noexcept {
+  void between_instructions() noexcept {
     if (!literals_.empty() && e_.size() - first_literal_ > 2048U) {
       const label after = e_.new_label();
       e_.jump(after);
@@ -1487,10 +1164,8 @@ private:
       return detour(in);
     case opcode::call:
       return call(in);
-    case opcode::guard: {
-      const cond c = condition(word(in, 0));
-      return go_to_if(arch::thumb::negate(c), in, 1);
-    }
+    case opcode::guard:
+      return guard(in);
     case opcode::source:
       return position(word(in, 0));
     case opcode::br:
@@ -1508,137 +1183,16 @@ private:
     }
   }
 
-  void position(std::uint32_t source) noexcept {
-    const auto added = out_.positions.try_push_back(source_position{static_cast<std::uint32_t>(e_.size()), source});
-    check(added);
-  }
-
-  void all_blocks() noexcept {
-    const auto reserved = blocks_.try_reserve(f_.blocks().size());
-    check(reserved);
-    const auto resized = first_site_.try_resize(f_.blocks().size(), none);
-    check(resized);
-    for (std::size_t i = 0; i < f_.blocks().size() && !failed_; ++i) {
-      const label l = e_.new_label();
-      const auto added = blocks_.try_push_back(l);
-      check(added);
-    }
-    ir::block_kind before = ir::block_kind::normal;
-    for (std::size_t i = 0; i < homes_.order().size() && !failed_; ++i) {
-      block_ = homes_.order()[i];
-      const ir::block_info &info = f_.blocks()[block_];
-      next_block_ = i + 1U < homes_.order().size() ? homes_.order()[i + 1U] : none;
-      if (next_block_ != none && f_.blocks()[next_block_].kind != info.kind) {
-        next_block_ = none; // stubs may come between
-      }
-      if (info.kind != before) {
-        emit_stubs(); // a slow block has to know all places it comes back to
-        before = info.kind;
-      }
-      e_.bind(blocks_[block_]);
-      if (info.kind != ir::block_kind::normal) {
-        position(source_position::unknown);
-      }
-      if (info.kind == ir::block_kind::slow) {
-        enter_slow(block_);
-      }
-      for (at_ = info.first; at_ != none && !failed_; at_ = f_.instructions()[at_].next) {
-        const ir::instruction in = f_.instructions()[at_];
-        if (!chosen_.is_absorbed(at_)) {
-          jump_over_literals();
-          instruction(in);
-        }
-      }
-    }
-    emit_stubs();
-  }
-
-  encoder &e_;
-  const ir::module &before_;
-  const ir::module &m_;
-  const ir::function &f_;
+  const ir::module &before_; ///< With `i64`.
   reloco::span<const label> functions_;
   thumb_options options_;
-  machine_code &out_;
-  selection chosen_;
-  allocation homes_;
-  reloco::vector<label> blocks_;
-  reloco::vector<move> moves_;
-  reloco::vector<stub> stubs_;
-  reloco::vector<site> sites_;
-  reloco::vector<std::uint32_t> first_site_; ///< By block.
-  reloco::vector<literal> literals_;         ///< Those that are not in the code yet.
-  reloco::vector<std::uint32_t> words_;      ///< See `place_arguments` and `place_results`.
-  std::size_t first_literal_ = 0;            ///< Where the first of `literals_` is loaded.
-  std::size_t passed_at_ = 0;                ///< In words, as the next three.
-  std::size_t saved_at_ = 0;
-  std::size_t result_address_at_ = 0;
-  std::size_t slots_at_ = 0;
-  std::size_t pushed_ = 0;
+  reloco::vector<literal> literals_;    ///< Those that are not in the code yet.
+  reloco::vector<std::uint32_t> words_; ///< See `place_arguments` and `place_results`.
+  std::size_t first_literal_ = 0;       ///< Where the first of `literals_` is loaded.
+  std::size_t pushed_ = 0;              ///< In words.
   reg_list kept_{};
-  std::int32_t frame_ = 0;     ///< Bytes below the saved registers.
-  std::uint32_t block_ = none; ///< Being generated.
-  std::uint32_t at_ = none;    ///< The instruction being generated.
-  std::uint32_t next_block_ = none;
+  std::int32_t frame_ = 0;  ///< Bytes below the saved registers.
   cond flag_ = cond::equal; ///< What holds if the value that is in the flags is true.
-  bool failed_ = false;
-  ir::problem problem_{};
-};
-
-/** @brief Generates all functions, one after another. */
-class RELOCO_OWNER module_generator {
-public:
-  module_generator(const ir::module &before RELOCO_LIFETIMEBOUND, const ir::module &m RELOCO_LIFETIMEBOUND,
-                   reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, const thumb_options &options) noexcept
-      : before_(before), m_(m), alloc_(alloc), options_(options), e_(alloc), functions_(alloc) {}
-
-  [[nodiscard]] reloco::expected<machine_code, ir::problem> try_generate() noexcept {
-    machine_code out(alloc_, arch::arch_id::thumb);
-    for (std::size_t i = 0; i < m_.symbols().size(); ++i) {
-      const label l = e_.new_label();
-      if (!functions_.try_push_back(l)) {
-        return no_memory();
-      }
-    }
-    for (std::uint32_t i = 0; i < m_.symbols().size(); ++i) {
-      if (m_.symbols()[i].kind == ir::symbol_kind::external) {
-        continue;
-      }
-      e_.align(4);
-      e_.bind(functions_[i]);
-      function_generator one(e_, before_, m_, m_.functions()[m_.symbols()[i].body], functions_, options_, out, alloc_);
-      if (const auto done = one.try_generate(); !done) {
-        return reloco::unexpected(done.error());
-      }
-    }
-    if (const auto finished = e_.try_finish(); !finished) {
-      if (finished.error() == reloco::error::allocation_failed) {
-        return no_memory();
-      }
-      return reloco::unexpected(
-          ir::problem{reloco::error::unsupported_operation, "a function is too long for its jumps", none, none});
-    }
-    for (std::size_t i = 0; i < functions_.size(); ++i) {
-      const bool external = m_.symbols()[i].kind == ir::symbol_kind::external;
-      if (!out.entries.try_push_back(external ? machine_code::nowhere : e_.position(functions_[i]))) {
-        return no_memory();
-      }
-    }
-    out.bytes = e_.take();
-    return out;
-  }
-
-private:
-  [[nodiscard]] static reloco::unexpected<ir::problem> no_memory() noexcept {
-    return reloco::unexpected(ir::problem{reloco::error::allocation_failed, "out of memory", none, none});
-  }
-
-  const ir::module &before_;
-  const ir::module &m_;
-  reloco::allocator_ref alloc_;
-  thumb_options options_;
-  encoder e_;
-  reloco::vector<label> functions_; ///< By symbol.
 };
 
 } // namespace detail::t32
@@ -1654,6 +1208,12 @@ try_compile_thumb(const ir::module &m, reloco::allocator_ref alloc, const thumb_
   if (!lowered) {
     return reloco::unexpected(lowered.error());
   }
-  detail::t32::module_generator all(m, lowered.value(), alloc, options);
-  return all.try_generate();
+  const ir::module &words = lowered.value();
+  return detail::try_generate_module<detail::t32::machine>(
+      words, alloc, arch::arch_id::thumb, 4,
+      [&](arch::thumb::encoder &e, const ir::function &f, reloco::span<const arch::thumb::label> functions,
+          machine_code &out) noexcept {
+        detail::t32::function_generator one(e, m, words, f, functions, options, out, alloc);
+        return one.try_generate();
+      });
 }

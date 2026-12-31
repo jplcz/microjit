@@ -19,7 +19,9 @@ include(GoogleTest)
 foreach(variant header_only shared)
     set(target jplcz_microjit_${variant}_tests)
     add_executable(${target}
+        test_aarch64_encoder.cpp
         test_arch.cpp
+        test_codegen_aarch64.cpp
         test_codegen_allocation.cpp
         test_codegen_selection.cpp
         test_codegen_thumb.cpp

@@ -26,6 +26,7 @@
 
 #include <microjit/arch/thumb/encoder.hpp>
 #include <microjit/codegen/allocation.hpp>
+#include <microjit/codegen/generator.hpp>
 #include <microjit/codegen/machine_code.hpp>
 #include <microjit/codegen/selection.hpp>
 #include <microjit/detail/compat.hpp>

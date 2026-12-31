@@ -9,7 +9,7 @@ SPDX-License-Identifier: BSD-2-Clause
 **Status: being implemented.** In `microjit/ir/` there are types, profiles, the integer operations on numbers
 (`eval.hpp`), the module with its builder and verifier (`module.hpp`, `builder.hpp`, `verifier.hpp`), the text format
 (`text.hpp`), the reference interpreter (`interpreter.hpp`) and an optimizer (`optimizer.hpp`). `microjit/codegen/` has
-the code generators for x86-64 and for Cortex-M. Still missing in these are floating point, atomics, `switch`,
+the code generators for x86-64, AArch64 and Cortex-M. Still missing in these are floating point, atomics, `switch`,
 `call_indirect`, `ptrtoint` and `inttoptr`, `stack_slot`, link slots and builder variables. The rest is a proposal.
 [Section 14](#14-decisions) lists what is decided and what is still open.
 
@@ -770,12 +770,16 @@ For targets with 32-bit registers, `ir/lower_long.hpp` first replaces each `i64`
 is nothing to link. Everything after that only sees values that fit a register. On Cortex-M the carry between the halves
 stays in the CPU's flags, so a sum of `i64` is two instructions, and a comparison with a branch three or five.
 
+The generators for load/store architectures share a base class (`codegen/generator.hpp`), which knows where values are
+and does everything about control: moves that happen at once, branches, exits, and slow blocks. A target adds its
+instructions, its frame and its calling convention.
+
 Registers are then assigned in one pass over the function. If it is free, a value gets the register of the block
 parameter it is passed to, or the one in which it arrives or a call takes it, which saves moves.
 
 Done so far: the IR with its builder, verifier, printer, parser and reference interpreter; the optimizer; the
-generators for x86-64 and Thumb-2 (Cortex-M) with their instruction selection; and backends for Linux and for systems
-without an MMU. The proposed order of the rest: AArch64, RISC-V and the other 32-bit targets.
+generators for x86-64, AArch64 and Thumb-2 (Cortex-M) with their instruction selection; and backends for Linux and for
+systems without an MMU. The proposed order of the rest: RISC-V and the other 32-bit targets.
 
 ## 14. Decisions
 

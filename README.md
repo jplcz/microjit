@@ -17,9 +17,9 @@ programs. It allocates only from an allocator you give it, throws nothing, and r
 a backend that you can write yourself.
 
 > **Status: early.** IR can be built from C++ or read from text, checked, interpreted, optimized, and compiled for
-> x86-64 with the System V calling convention, and for Cortex-M from Armv7-M on. The code for Cortex-M has only run in
-> an emulator so far. There are backends for Linux programs and for firmware. Other architectures, floating point and
-> atomics are still missing.
+> x86-64 with the System V calling convention, for AArch64, and for Cortex-M from Armv7-M on. The code for AArch64 and
+> Cortex-M has only run in an emulator so far. There are backends for Linux programs and for firmware. Other
+> architectures, floating point and atomics are still missing.
 
 | Document | Covers |
 |---|---|

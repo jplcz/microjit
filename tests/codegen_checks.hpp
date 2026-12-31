@@ -1,0 +1,509 @@
+// SPDX-FileCopyrightText: 2026 Jarosław Pelczar
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+#pragma once
+
+/** @file codegen_checks.hpp
+ * @brief What the code of every generator for a 64-bit target has to do, when it runs on such a CPU.
+ *
+ * `Target` has `options`, and `compile(module, options)`.
+ */
+
+#include "program_runner.hpp"
+#include "random_program.hpp"
+
+#include <microjit/codegen/placement.hpp>
+#include <microjit/ir/eval.hpp>
+#include <microjit/ir/optimizer.hpp>
+#include <microjit/ir/text.hpp>
+#if defined(__linux__)
+#include <microjit/os/linux.hpp>
+#endif
+
+#include <reloco/default_allocator.hpp>
+#include <reloco/string_view.hpp>
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace microjit_test {
+
+namespace ir = microjit::ir;
+using numbers = std::vector<std::uint64_t>;
+
+inline ir::module parsed(reloco::string_view text) {
+  auto m = ir::parse(text, reloco::default_allocator());
+  EXPECT_TRUE(m.has_value()) << m.error().line << ":" << m.error().column << ": " << m.error().message;
+  return std::move(m).value();
+}
+
+/// The message of the generator's refusal; "" if it accepts.
+template <class Target>
+const char *RELOCO_STATIC_STR refusal(reloco::string_view text, const typename Target::options &options = {}) {
+  const ir::module m = parsed(text);
+  const auto code = Target::compile(m, options);
+  return code ? "" : code.error().message;
+}
+
+template <class Target> void check_refusals(unsigned registers) {
+  EXPECT_STREQ(refusal<Target>("profile kernel.1 func host @f() -> (i64, i64, i64) { ^e: ret 1, 2, 3 }"),
+               "the function has more results than there are registers for them");
+  EXPECT_STREQ(
+      refusal<Target>("profile kernel.1 external @x() -> (i64, i64, i64) func @f() { ^e: %a, %b, %c = call @x() ret }"),
+      "the call has more results than there are registers for them");
+  std::string types = "i64";
+  std::string parameters = "%p0: i64";
+  std::string passed = "%a";
+  for (unsigned i = 1; i <= registers; ++i) {
+    types += ", i64";
+    parameters += ", %p" + std::to_string(i) + ": i64";
+    passed += ", " + std::to_string(i);
+  }
+  const std::string many = "profile kernel.1 func @f(%a: i64) -> i64 { ^e: tail_call @g(" + passed + ") }\nfunc @g(" +
+                           parameters + ") -> i64 { ^e: ret 0 }";
+  EXPECT_STREQ(refusal<Target>(many), "the tail call passes more arguments on the stack than its function was given");
+  typename Target::options tight;
+  tight.most_frame = 0;
+  const std::string calls =
+      "profile kernel.1 external @g(" + types + ")\nfunc @f(%a: i64) { ^e: call @g(" + passed + ") ret }";
+  EXPECT_STREQ(refusal<Target>(calls, tight), "the function needs more stack than allowed");
+}
+
+template <class Target> void check_source_positions() {
+  const ir::module m = parsed("profile kernel.1 func host @f(%a: i32, %b: i32) -> i32 {\n"
+                              "^e: src 7 %c = add.i32 %a, %b src 9 %d = mul.i32 %c, %b ret %d }");
+  const auto code = Target::compile(m, {});
+  ASSERT_TRUE(code.has_value());
+  std::vector<std::uint32_t> found;
+  std::uint32_t before = 0;
+  for (const microjit::codegen::source_position &each : code.value().positions) {
+    EXPECT_GE(each.at, before);
+    before = each.at;
+    found.push_back(each.number);
+  }
+  EXPECT_EQ(found, (std::vector<std::uint32_t>{microjit::codegen::source_position::unknown, 7, 9}));
+}
+
+#if defined(__linux__)
+
+/// How far the frame of a function is from where calling conventions want it, with garbage above the 16 bits that
+/// generated code expects.
+[[gnu::noinline]] inline std::uint32_t misaligned() {
+  std::uintptr_t frame = 0;
+  RELOCO_UNSAFE("only the address counts") { frame = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)); }
+  return static_cast<std::uint32_t>(frame % 16U) | 0xABCD0000U;
+}
+
+/// A module, and its code in executable memory.
+template <class Target> class compiled {
+public:
+  using backend = microjit::os::linux_backend_tag;
+
+  explicit compiled(reloco::string_view text, const typename Target::options &options = {})
+      : compiled(parsed(text), options) {}
+  explicit compiled(ir::module m, const typename Target::options &options = {}) : m_(std::move(m)) {
+    context_ = microjit::os::os_backend_traits<backend>::try_create_context().value();
+    const auto code = Target::compile(m_, options);
+    EXPECT_TRUE(code.has_value()) << code.error().message;
+    std::vector<std::uintptr_t> externals(m_.symbols().size());
+    set(externals, "mix", address(mix));
+    set(externals, "many", address(many));
+    set(externals, "touch", address(touch));
+    set(externals, "look", address(look));
+    set(externals, "misaligned", address(misaligned));
+    placed_.emplace_back(microjit::codegen::placed_code<backend>::try_place(context_, code.value(), externals).value());
+  }
+
+  /// Calls `f`, whose parameters are like those of a random program.
+  state native(const numbers &a, const memory &start) const {
+    using type = two_words (*)(unsigned char *, std::uint64_t, std::uint64_t, std::uint32_t, std::uint16_t,
+                               std::uint8_t, bool, std::uint64_t);
+    memory bytes = start;
+    numbers results;
+    RELOCO_UNSAFE("this is the signature of `f`") {
+      const auto f = reinterpret_cast<type>(placed_.at(0).address(m_.find("f").value()));
+      const two_words r =
+          f(bytes.data(), a.at(0), a.at(1), static_cast<std::uint32_t>(a.at(2)), static_cast<std::uint16_t>(a.at(3)),
+            static_cast<std::uint8_t>(a.at(4)), a.at(5) % 2U == 1U, a.at(6));
+      results = {r.first, r.second};
+    }
+    return state{results, bytes};
+  }
+
+  template <class F> F *function(reloco::string_view name) const {
+    RELOCO_UNSAFE("the tests name the right type") {
+      return reinterpret_cast<F *>(placed_.at(0).address(m_.find(name).value()));
+    }
+  }
+
+private:
+  void set(std::vector<std::uintptr_t> &externals, reloco::string_view name, std::uintptr_t to) const {
+    const auto s = m_.find(name);
+    if (s) {
+      externals.at(s.value().index) = to;
+    }
+  }
+
+  ir::module m_;
+  microjit::os::os_backend_traits<backend>::context_type context_{};
+  std::vector<microjit::codegen::placed_code<backend>> placed_;
+};
+
+template <class Target> void check_loop() {
+  const compiled<Target> c(R"(profile kernel.1
+func host @sum(%n: i32) -> i64 {
+^entry:
+  br ^loop(0, %n)
+^loop(%sum: i64, %i: i32):
+  %wide = zext.i64 %i
+  %next = add.i64 %sum, %wide
+  %less = sub.i32 %i, 1
+  %more = icmp.ne.i32 %less, 0
+  br_if %more, ^loop(%next, %less), ^done
+^done:
+  ret %next
+})");
+  EXPECT_EQ(c.template function<std::uint64_t(std::uint32_t)>("sum")(1000), 500500U);
+}
+
+/// Values of type @p t at which operations do something special.
+inline std::vector<std::uint64_t> edges_of(ir::type t) {
+  const std::uint64_t mask = ~std::uint64_t{0} >> (64U - ir::integer_bits(t));
+  std::vector<std::uint64_t> edges;
+  for (const std::uint64_t each : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{7}, mask,
+                                   mask - 1U, mask >> 1U, (mask >> 1U) + 1U, std::uint64_t{0x123456789ABCDEFU}}) {
+    if (std::find(edges.begin(), edges.end(), each & mask) == edges.end()) {
+      edges.push_back(each & mask);
+    }
+  }
+  return edges;
+}
+
+/// Calls a function of two numbers of type @p t. Whatever is above a small one is garbage.
+template <class Target>
+std::uint64_t call(const compiled<Target> &c, const std::string &name, ir::type t, std::uint64_t a, std::uint64_t b) {
+  using full = std::uint64_t;
+  const unsigned bits = ir::integer_bits(t);
+  const full garbage = bits == 64U ? 0U : 0xA5A5A5A5A5A5A5A5U << (bits < 8U ? 8U : bits); // a `bool` is a byte
+  return c.template function<full(full, full)>(name)(a | garbage, b | garbage);
+}
+
+// Every operation in every size with values at the edges, against `eval`; the second operand is also a constant.
+template <class Target> void check_integers_at_the_edges(const typename Target::options &options = {}) {
+  const std::vector<std::string> binary{"add",  "sub",  "mul",  "umulh", "smulh", "udiv", "sdiv",
+                                        "urem", "srem", "and",  "or",    "xor",   "shl",  "lshr",
+                                        "ashr", "rotl", "rotr", "umin",  "umax",  "smin", "smax"};
+  const std::vector<std::string> unary{"neg", "not", "clz", "ctz", "popcnt", "bswap"};
+  for (const ir::type t : {ir::type::i1, ir::type::i8, ir::type::i16, ir::type::i32, ir::type::i64}) {
+    const unsigned bits = ir::integer_bits(t);
+    const std::vector<std::uint64_t> edges = edges_of(t);
+    const std::string name = "i" + std::to_string(bits);
+    std::string text = "profile kernel.1\n";
+    const std::string parameters = "(%a: " + name + ", %b: " + name + ") -> i64 { ^e: %r = ";
+    const std::string finish =
+        t == ir::type::i64 ? std::string(" ret %r }\n") : std::string(" %w = zext.i64 %r ret %w }\n");
+    for (const std::string &op : binary) {
+      text += "func host @" + op + parameters + op + "." + name + " %a, %b" + finish;
+      for (std::size_t k = 0; k < edges.size(); ++k) {
+        const std::string number = std::to_string(edges.at(k));
+        text +=
+            "func host @" + op + "_r" + std::to_string(k) + parameters + op + "." + name + " %a, " + number + finish;
+        text += "func host @" + op + "_l" + std::to_string(k) + parameters + op + "." + name + " " + number + ", %b" +
+                finish;
+      }
+    }
+    for (const std::string &op : unary) {
+      if (op != "bswap" || bits >= 16U) {
+        text += "func host @" + op + parameters + op + "." + name + " %a" + finish;
+      }
+    }
+    const compiled<Target> c(text, options);
+    for (std::size_t x = 0; x < edges.size(); ++x) {
+      const std::uint64_t a = edges.at(x);
+      for (std::size_t y = 0; y < edges.size(); ++y) {
+        const std::uint64_t b = edges.at(y);
+        for (std::size_t i = 0; i < binary.size(); ++i) {
+          const std::string &op = binary.at(i);
+          const std::uint64_t expected = ir::eval(static_cast<ir::int_op>(i), t, a, b);
+          EXPECT_EQ(call<Target>(c, op, t, a, b), expected) << op << "." << name << " " << a << ", " << b;
+          EXPECT_EQ(call<Target>(c, op + "_r" + std::to_string(y), t, a, 0), expected)
+              << op << "." << name << " " << a << ", constant " << b;
+          EXPECT_EQ(call<Target>(c, op + "_l" + std::to_string(x), t, 0, b), expected)
+              << op << "." << name << " constant " << a << ", " << b;
+        }
+      }
+      for (std::size_t i = 0; i < unary.size(); ++i) {
+        if (unary.at(i) != "bswap" || bits >= 16U) {
+          EXPECT_EQ(call<Target>(c, unary.at(i), t, a, 0), ir::eval(static_cast<ir::int_unary_op>(i), t, a))
+              << unary.at(i) << "." << name << " " << a;
+        }
+      }
+    }
+  }
+}
+
+/// What a function gives that returns a number and a flag.
+template <class Target>
+ir::int_with_flag call_with_flag(const compiled<Target> &c, const std::string &name, std::uint64_t a, std::uint64_t b,
+                                 bool carry) {
+  const two_words r = c.template function<two_words(std::uint64_t, std::uint64_t, bool)>(name)(a, b, carry);
+  EXPECT_LE(r.second, 1U) << name;
+  return ir::int_with_flag{r.first, r.second != 0U};
+}
+
+// Every operation with a flag, and every comparison: as a number, for `select`, and to branch.
+template <class Target> void check_flags_at_the_edges() {
+  const std::vector<std::string> flags{"sadd_overflow", "ssub_overflow", "smul_overflow",
+                                       "umul_overflow", "add_carry",     "sub_borrow"};
+  const std::vector<std::string> conditions{"eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge"};
+  for (const ir::type t : {ir::type::i1, ir::type::i8, ir::type::i16, ir::type::i32, ir::type::i64}) {
+    const std::string name = "i" + std::to_string(ir::integer_bits(t));
+    const std::vector<std::uint64_t> edges = edges_of(t);
+    std::string text = "profile kernel.1\n";
+    const std::string parameters = "(%a: " + name + ", %b: " + name + ", %c: i1) -> (i64, i64) { ^e: ";
+    const std::string value = t == ir::type::i64 ? std::string("%r") : std::string("%v");
+    const std::string widen = t == ir::type::i64 ? std::string() : std::string(" %v = zext.i64 %r");
+    // With a variable as the second operand, and with each constant.
+    for (std::size_t k = 0; k <= edges.size(); ++k) {
+      const bool constant = k < edges.size();
+      const std::string suffix = constant ? "_" + std::to_string(k) : "";
+      const std::string b = constant ? std::to_string(edges.at(k)) : "%b";
+      for (std::size_t i = 0; i < flags.size(); ++i) {
+        text += "func host @" + flags.at(i) + suffix + parameters;
+        text += "%r, %o = " + flags.at(i) + "." + name + " %a, " + b + (i >= 4U ? ", %c" : "") + widen;
+        text += " %f = zext.i64 %o ret " + value + ", %f }\n";
+      }
+      for (const std::string &op : conditions) {
+        const std::string compares = "%r = icmp." + op + "." + name + " %a, " + b;
+        text += "func host @" + op + suffix + parameters + compares;
+        text += " %s = select.i64 %r, 1, 77 %f = zext.i64 %r ret %s, %f }\n";
+        text += "func host @br_" + op + suffix + parameters + compares;
+        text += " br_if %r, ^x, ^y ^x: ret 1, 1 ^y: ret 77, 0 }\n";
+        text += "func host @opposite_" + op + suffix + parameters + compares;
+        text += " br_if %r, ^x(1), ^y ^y: ret 77, 0 ^x(%k: i64): ret %k, 1 }\n";
+      }
+    }
+    const compiled<Target> c(text);
+    for (const std::uint64_t a : edges) {
+      for (std::size_t k = 0; k < edges.size(); ++k) {
+        const std::uint64_t b = edges.at(k);
+        for (const std::string &suffix : {std::string(), "_" + std::to_string(k)}) {
+          const std::string of = "." + name + suffix + " " + std::to_string(a) + ", " + std::to_string(b);
+          for (std::size_t i = 0; i < flags.size(); ++i) {
+            for (const bool carry : {false, true}) {
+              const ir::int_with_flag expected = i == 4U   ? ir::eval_add_carry(t, a, b, carry)
+                                                 : i == 5U ? ir::eval_sub_borrow(t, a, b, carry)
+                                                           : ir::eval(static_cast<ir::overflow_op>(i), t, a, b);
+              const ir::int_with_flag r = call_with_flag(c, flags.at(i) + suffix, a, b, carry);
+              EXPECT_EQ(r.value, expected.value) << flags.at(i) << of << ", " << carry;
+              EXPECT_EQ(r.flag, expected.flag) << flags.at(i) << of << ", " << carry;
+            }
+          }
+          for (std::size_t i = 0; i < conditions.size(); ++i) {
+            const bool expected = ir::eval(static_cast<ir::int_cond>(i), t, a, b);
+            for (const std::string &op : {conditions.at(i), "br_" + conditions.at(i), "opposite_" + conditions.at(i)}) {
+              const ir::int_with_flag r = call_with_flag(c, op + suffix, a, b, false);
+              EXPECT_EQ(r.flag, expected) << op << of;
+              EXPECT_EQ(r.value, expected ? 1U : 77U) << op << of;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Every conversion, and offsets of pointers with a sign.
+template <class Target> void check_conversions() {
+  const std::vector<ir::type> types{ir::type::i1, ir::type::i8, ir::type::i16, ir::type::i32, ir::type::i64};
+  const std::vector<std::string> conversions{"zext", "sext", "trunc"};
+  std::string text = "profile kernel.1\n";
+  for (const ir::type from : types) {
+    const std::string a = "i" + std::to_string(ir::integer_bits(from));
+    for (const ir::type to : types) {
+      const std::string b = "i" + std::to_string(ir::integer_bits(to));
+      const std::string finish =
+          to == ir::type::i64 ? std::string(" ret %r }\n") : std::string(" %w = zext.i64 %r ret %w }\n");
+      for (const std::string &op : conversions) {
+        if (from != to && (op == "trunc") == (ir::integer_bits(from) > ir::integer_bits(to))) {
+          text += "func host @" + op + "_" + a + "_" + b + "(%a: " + a + ") -> i64 { ^e: %r = " + op + "." + b + " %a" +
+                  finish;
+        }
+      }
+    }
+    text += "func host @add_" + a + "(%p: ptr, %a: " + a + ") -> ptr { ^e: %r = ptradd_s %p, %a ret %r }\n";
+    for (const std::uint64_t each : edges_of(from)) {
+      const std::string n = std::to_string(each);
+      text +=
+          "func host @add_" + a + "_" + n + "(%p: ptr) -> ptr { ^e: %r = ptradd_s %p, " + a + " " + n + " ret %r }\n";
+    }
+  }
+  const compiled<Target> c(text);
+  using full = std::uint64_t;
+  for (const ir::type from : types) {
+    const std::string name = "i" + std::to_string(ir::integer_bits(from));
+    for (const full a : edges_of(from)) {
+      for (const ir::type to : types) {
+        for (const std::string &op : conversions) {
+          if (from != to && (op == "trunc") == (ir::integer_bits(from) > ir::integer_bits(to))) {
+            const std::string function = op + "_" + name + "_i" + std::to_string(ir::integer_bits(to));
+            const full expected = op == "sext"    ? ir::eval_sext(from, to, a)
+                                  : op == "trunc" ? a & (~full{0} >> (64U - ir::integer_bits(to)))
+                                                  : a;
+            EXPECT_EQ(c.template function<full(full)>(function)(a), expected) << function << " " << a;
+          }
+        }
+      }
+      const std::string adds = "add_" + name;
+      const std::string adds_constant = adds + "_" + std::to_string(a);
+      const full sum = 0x100000000U + ir::eval_sext(from, ir::type::i64, a);
+      EXPECT_EQ(c.template function<full(full, full)>(adds)(0x100000000U, a), sum) << name << " " << a;
+      EXPECT_EQ(c.template function<full(full)>(adds_constant)(0x100000000U), sum) << name << " " << a;
+    }
+  }
+}
+
+// 40 values go around in a loop: far more than there are registers, and more than are moved directly.
+template <class Target> void check_many_block_parameters() {
+  std::string text = "profile kernel.1\nfunc host @f(%n: i64) -> i64 {\n^e: br ^loop(%n";
+  std::string parameters;
+  std::string turned;
+  for (int i = 0; i < 40; ++i) {
+    const std::string s = std::to_string(i);
+    text += ", " + std::to_string(i * i);
+    parameters += ", %x" + s + ": i64";
+    turned += ", %x" + std::to_string((i + 1) % 40);
+  }
+  std::string fixed;
+  for (int i = 0; i < 40; ++i) {
+    const std::string s = std::to_string(i);
+    const std::string n = std::to_string(i + 1);
+    fixed += " %m" + n + " = mul.i64 %t" + s + ", 3 %t" + n + " = add.i64 %m" + n + ", %x" + s;
+  }
+  text += ")\n^loop(%i: i64" + parameters +
+          "): %less = sub.i64 %i, 1 %more = icmp.ne.i64 %less, 0\n br_if %more, ^loop(%less" + turned +
+          "), ^done\n^done: %t0 = add.i64 0, 0" + fixed + " ret %t40 }";
+  const compiled<Target> c(text);
+  for (const unsigned n : {1U, 2U, 39U, 100U}) {
+    std::uint64_t expected = 0;
+    for (unsigned i = 0; i < 40U; ++i) {
+      const std::uint64_t x = (i + n - 1U) % 40U;
+      expected = expected * 3U + x * x;
+    }
+    EXPECT_EQ(c.template function<std::uint64_t(std::uint64_t)>("f")(n), expected);
+  }
+}
+
+// C++ says nothing about the bits above a small argument. This caller puts garbage there.
+template <class Target> void check_garbage_above_arguments() {
+  const compiled<Target> c(R"(profile kernel.1
+func host @f(%a: i32, %b: i16, %c: i8, %d: i64, %e: i32, %f: i16, %g: i32, %h: i8) -> i64 {
+^e:
+  %a2 = zext.i64 %a
+  %b2 = zext.i64 %b
+  %c2 = zext.i64 %c
+  %e2 = zext.i64 %e
+  %f2 = zext.i64 %f
+  %g2 = zext.i64 %g
+  %h2 = zext.i64 %h
+  %1 = add.i64 %a2, %b2
+  %2 = add.i64 %1, %c2
+  %3 = add.i64 %2, %d
+  %4 = add.i64 %3, %e2
+  %5 = add.i64 %4, %f2
+  %6 = add.i64 %5, %g2
+  %7 = add.i64 %6, %h2
+  ret %7
+})");
+  using full = std::uint64_t;
+  const auto f = c.template function<full(full, full, full, full, full, full, full, full)>("f");
+  const full garbage = 0xABCDEF0100000000U;
+  EXPECT_EQ(f(garbage | 1U, garbage | 0x50002U, garbage | 0x704U, 8, garbage | 16U, garbage | 0x90020U, garbage | 64U,
+              garbage | 0x7780U),
+            0xFFU);
+}
+
+// Every argument arrives, also those on the stack: from C++, to an internal function, and in a tail call.
+template <class Target> void check_many_arguments() {
+  const std::string types = "%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64, %a6: i64, %a7: i64, "
+                            "%a8: i64, %a9: i64, %a10: i64, %a11: i64";
+  std::string text = "profile kernel.1\nfunc host @f(" + types + ") -> i64 { ^e: %r = call @g(%a11, %a10, %a9, %a8, " +
+                     "%a7, %a6, %a5, %a4, %a3, %a2, %a1, %a0) ret %r }\nfunc @g(" + types +
+                     ") -> i64 { ^e: tail_call @h(%a1, %a2, %a3, %a4, %a5, %a6, %a7, %a8, %a9, %a10, %a11, %a0) }\n" +
+                     "func @h(" + types + ") -> i64 { ^e: %s0 = add.i64 0, %a0\n";
+  for (int i = 1; i < 12; ++i) {
+    const std::string n = std::to_string(i);
+    text +=
+        "%m" + n + " = mul.i64 %s" + std::to_string(i - 1) + ", 16 %s" + n + " = add.i64 %m" + n + ", %a" + n + "\n";
+  }
+  text += "ret %s11 }";
+  const compiled<Target> c(text);
+  using full = std::uint64_t;
+  const auto f = c.template function<full(full, full, full, full, full, full, full, full, full, full, full, full)>("f");
+  EXPECT_EQ(f(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12), 0xBA987654321CU);
+}
+
+// With each number of registers to save and of words in the frame.
+template <class Target> void check_calls() {
+  for (int kept = 0; kept < 30; ++kept) {
+    std::string text = "profile kernel.1\nexternal @misaligned() -> i16\nfunc host @f(%a: i32) -> i32 {\n^e:\n";
+    std::string sums = "%s0 = zext.i32 %r\n";
+    for (int i = 0; i < kept; ++i) {
+      const std::string n = std::to_string(i);
+      text += "%x" + n + " = mul.i32 %a, " + std::to_string(i + 3) + "\n";
+      sums += "%s" + std::to_string(i + 1) + " = add.i32 %s" + n + ", %x" + n + "\n";
+    }
+    text += "%r = call @misaligned()\n" + sums + "ret %s" + std::to_string(kept) + " }";
+    const compiled<Target> c(text);
+    EXPECT_EQ(c.template function<std::uint32_t(std::uint32_t)>("f")(0), 0U) << kept;
+  }
+}
+
+// The addresses of the externals are far from most calls.
+template <class Target> void check_long_function() {
+  std::string text = "profile kernel.1\nexternal @mix(i32, i64) -> i64\nfunc host @f(%x0: i64) -> i64 {\n^e:\n";
+  std::uint64_t expected = 5;
+  for (std::uint32_t i = 0; i < 1500; ++i) {
+    const std::string next = std::to_string(i + 1U);
+    text += "%x" + next + " = call @mix(" + std::to_string(i) + ", %x" + std::to_string(i) + ")\n";
+    expected = mix(i, expected);
+  }
+  text += "ret %x1500 }";
+  const compiled<Target> c(text);
+  EXPECT_EQ(c.template function<std::uint64_t(std::uint64_t)>("f")(5), expected);
+}
+
+/// Runs random programs, as they are and optimized; `options_for(seed)` are the options for one.
+template <class Target, class OptionsFor> void check_random_programs(std::uint32_t most, OptionsFor options_for) {
+  const seeds chosen = seeds_to_test(most);
+  for (std::uint32_t i = 0; i < chosen.count; ++i) {
+    const std::uint32_t seed = chosen.first + i;
+    const std::string text = random_program(seed).make();
+    const ir::module m = parsed(text);
+    ir::module better = parsed(text);
+    ASSERT_TRUE(ir::try_optimize(better, reloco::default_allocator()).has_value());
+    const typename Target::options options = options_for(seed);
+    const compiled<Target> plain(parsed(text), options);
+    const compiled<Target> optimized(std::move(better), options);
+    ASSERT_FALSE(::testing::Test::HasFailure()) << "seed " << seed;
+    random_inputs inputs(seed);
+    for (int round = 0; round < 6; ++round) {
+      inputs.next();
+      const state expected = interpreted(m, inputs.numbers(), inputs.bytes());
+      EXPECT_EQ(plain.native(inputs.numbers(), inputs.bytes()), expected);
+      EXPECT_EQ(optimized.native(inputs.numbers(), inputs.bytes()), expected) << "optimized";
+      ASSERT_FALSE(::testing::Test::HasFailure()) << "seed " << seed << ", round " << round << "\n" << text;
+    }
+  }
+}
+
+#endif
+
+} // namespace microjit_test

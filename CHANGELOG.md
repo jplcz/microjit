@@ -11,6 +11,7 @@
 - `os/flat_memory.hpp`: the backend for systems without an MMU, such as firmware. It needs neither locks nor a system,
   and cleans the caches of Cortex-M CPUs that have them.
 - `arch/x86_64/encoder.hpp`: machine code for x86-64.
+- `arch/aarch64/encoder.hpp`: machine code for AArch64.
 - `arch/thumb/encoder.hpp`: machine code for Cortex-M from Armv7-M on, in the shortest form.
 - `ir/optimizer.hpp`: an optimizer for any target. It folds constants, shares results, forwards loads and stores by
   region, and removes dead code, stores, branches and block parameters. It moves what does not change out of loops, and
@@ -19,6 +20,8 @@
 - `codegen/x86_64.hpp`: the code generator for x86-64, with the register allocation in `codegen/allocation.hpp`, which
   avoids moves for arguments, calls and loops.
 - `codegen/thumb.hpp`: the code generator for Cortex-M from Armv7-M on, with Arm's calling convention for C++.
+- `codegen/aarch64.hpp`: the code generator for AArch64. It shares the order of blocks, moves, branches and slow blocks
+  with the one for Cortex-M, in `codegen/generator.hpp`.
 - `codegen/selection.hpp`: finds the operations that the instruction using them can do as well, for any target. On
   x86-64, addresses with a shifted index, shifted sums, and comparisons, also with memory.
 - `codegen/placement.hpp`: puts generated code into executable memory, through an OS backend.
