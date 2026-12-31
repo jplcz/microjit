@@ -46,6 +46,8 @@ inline constexpr reloco::array<std::uint8_t, 6> argument_numbers{
 inline constexpr register_file homes{
     bit(reg::rsi) | bit(reg::rdi) | bit(reg::r8) | bit(reg::r9) | bit(reg::r10) | bit(reg::r11),
     bit(reg::rbx) | bit(reg::rbp) | bit(reg::r12) | bit(reg::r13) | bit(reg::r14) | bit(reg::r15), argument_numbers};
+/** @brief Has the address of an indirect call: takes no argument, and no function keeps it for its caller. */
+inline constexpr reg call_register = reg::r11;
 inline constexpr reloco::array<reg, 8> result_registers{
     {reg::rax, reg::rdx, reg::rcx, reg::rsi, reg::rdi, reg::r8, reg::r9, reg::r10}};
 
@@ -204,11 +206,11 @@ private:
                                       : if_many(b.shape.parameter_count));
     }
     for (const ir::instruction &in : f_.instructions()) {
-      if (in.op == opcode::call) {
+      if (ir::is_call(in.op)) {
         calls = true;
-        outgoing = largest(outgoing, arguments_on_stack(std::uint32_t{in.operand_count} - 1U));
+        outgoing = largest(outgoing, arguments_on_stack(ir::argument_count(in)));
       }
-      if (in.op == opcode::call || in.op == opcode::tail_call) {
+      if (ir::is_call(in.op) || ir::is_tail_call(in.op)) {
         passing = largest(passing, if_many(in.operand_count));
       }
     }
@@ -1353,13 +1355,19 @@ private:
       refuse("the call has more results than there are registers for them");
       return;
     }
-    for (std::uint32_t i = 0; i + 1U < in.operand_count; ++i) {
+    for (std::uint32_t i = 0; i < ir::argument_count(in); ++i) {
       add_move(i < argument_registers.size() ? in_register(argument_registers[i])
                                              : on_stack(words(i - argument_registers.size())),
                operand(in, i + std::size_t{1}));
     }
+    const bool indirect = ir::is_indirect(in.op);
+    if (indirect) {
+      add_move(in_register(call_register), operand(in, in.operand_count - std::size_t{1}));
+    }
     do_moves();
-    if (external) {
+    if (indirect) {
+      e_.call(call_register);
+    } else if (external) {
       e_.move_address(reg::rax, 0);
       const auto added = out_.addresses.try_push_back(address_slot{static_cast<std::uint32_t>(e_.size() - 8U), callee});
       check(added);
@@ -1380,7 +1388,7 @@ private:
   }
 
   void tail_call(const ir::instruction &in) noexcept {
-    const std::uint32_t count = in.operand_count - 1U;
+    const std::uint32_t count = ir::argument_count(in);
     if (arguments_on_stack(count) > arguments_on_stack(f_.blocks()[0].shape.parameter_count)) {
       refuse("the tail call passes more arguments on the stack than its function was given");
       return;
@@ -1390,9 +1398,17 @@ private:
                                              : incoming(i - argument_registers.size()),
                operand(in, i + std::size_t{1}));
     }
+    const bool indirect = ir::is_indirect(in.op);
+    if (indirect) {
+      add_move(in_register(call_register), operand(in, in.operand_count - std::size_t{1}));
+    }
     do_moves();
     epilogue();
-    e_.jump(functions_[word(in, 0)]);
+    if (indirect) {
+      e_.jump(call_register);
+    } else {
+      e_.jump(functions_[word(in, 0)]);
+    }
   }
 
   void ret(const ir::instruction &in) noexcept {
@@ -1440,6 +1456,7 @@ private:
     case opcode::detour:
       return detour(in);
     case opcode::call:
+    case opcode::call_indirect:
       return call(in);
     case opcode::guard: {
       const cond c = condition(word(in, 0));
@@ -1456,6 +1473,7 @@ private:
     case opcode::ret:
       return ret(in);
     case opcode::tail_call:
+    case opcode::tail_call_indirect:
       return tail_call(in);
     case opcode::resume:
       return resume(in);

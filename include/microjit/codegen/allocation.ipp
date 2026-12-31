@@ -81,10 +81,10 @@ MICROJIT_API reloco::result<void> allocation::try_measure(const ir::function &f,
       if (chosen.is_absorbed(at)) {
         continue;
       }
-      if (in.op == ir::opcode::call) {
+      if (ir::is_call(in.op)) {
         RELOCO_RETURN_IF_ERROR(calls_.try_push_back(2U * number));
         changed_[b] |= regs.lost;
-        for (std::size_t k = 0; k < regs.arguments.size() && k + 1U < in.operand_count; ++k) {
+        for (std::size_t k = 0; k < regs.arguments.size() && k < ir::argument_count(in); ++k) {
           values_[f.operands(in)[k + 1U]].argument = regs.arguments[k];
         }
       }
@@ -319,7 +319,7 @@ MICROJIT_API reloco::result<void> allocation::try_assign(const ir::function &f, 
           wanted = l.home.index;
         }
       };
-      if (in.result_count > 0U && in.op != ir::opcode::call) {
+      if (in.result_count > 0U && !ir::is_call(in.op)) {
         chosen.visit_read(f, in, on_value);
       }
       for (std::uint32_t k = 0; k < in.result_count; ++k) {

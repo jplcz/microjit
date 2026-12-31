@@ -168,6 +168,7 @@ TEST_F(CodegenSelection, MemoryThatChanges) {
   EXPECT_EQ(absorbed("%l = load.i64 @m, %p store.i64 @m, %a, %p %k = icmp.ult.i64 %l, %b" + use), "icmp ");
   EXPECT_EQ(absorbed("%l = load.i64 @m, %p %k = icmp.ult.i64 %l, %b store.i64 @m, %a, %p" + use), "icmp ");
   EXPECT_EQ(absorbed("%l = load.i64 @m, %p call @x() %k = icmp.ult.i64 %l, %b" + use), "icmp ");
+  EXPECT_EQ(absorbed("%l = load.i64 @m, %p call_indirect @x, %p() %k = icmp.ult.i64 %l, %b" + use), "icmp ");
   EXPECT_EQ(absorbed("%l = load.i64 @m, %p %x = detour.i64 %t, %a, ^s() %k = icmp.ult.i64 %l, %x" + use +
                      "\nslow ^s() -> i64: resume 1"),
             "icmp ");

@@ -10,7 +10,7 @@ SPDX-License-Identifier: BSD-2-Clause
 (`eval.hpp`), the module with its builder and verifier (`module.hpp`, `builder.hpp`, `verifier.hpp`), the text format
 (`text.hpp`), the reference interpreter (`interpreter.hpp`) and an optimizer (`optimizer.hpp`). `microjit/codegen/` has
 the code generators for x86-64, AArch64, RISC-V (64 and 32 bits) and Cortex-M. Still missing in these are floating
-point, atomics, `call_indirect`, `ptrtoint` and `inttoptr`, `stack_slot`, link slots and builder variables.
+point, atomics, `ptrtoint` and `inttoptr`, `stack_slot`, link slots and builder variables.
 The rest is a proposal.
 [Section 14](#14-decisions) lists what is decided and what is still open.
 
@@ -242,7 +242,7 @@ shows that the case cannot occur.
 | `ret values` | Return the function's results |
 | `tail_call @f(args)` | Leave this frame and continue in `@f`, which has the same results and convention |
 | `tail_call_link #n(args)` | The same, to wherever link slot `n` points now |
-| `tail_call_indirect sig, %p(args)` | The same, to an address |
+| `tail_call_indirect @f, %p(args)` | The same, to the address `%p`, where there is a function like `@f` |
 | `resume values` | Only in a slow block: go back to where it was entered, with these results |
 | `trap` | Control must not get here; stops the way the target's trap instruction does |
 
@@ -404,8 +404,16 @@ external @float_op(ptr, i32, i32, i32) -> i32  reads(@ctx) writes(@ctx)
 - **Conventions**: `host` for functions that C++ calls (results as the C ABI returns them in registers, at most two
   integers), and `internal` (default) for calls between generated functions, with up to eight results in registers.
   `tail_call` needs both ends to be `internal`. A `host` function that calls an `internal` one is the way in.
-- `call_indirect sig, %p(args)` calls an address. On hardware that has them, functions reachable this way start with a
-  landing pad (`endbr64`, `bti c`).
+- `call_indirect @f, %p(args)` calls the address `%p` in the way that `@f` is called: with its signature, convention and
+  effects. `@f` is an internal function, for the address of another one like it, or an external, for functions that C++
+  can call. An external that is only used like this describes a type of function, and needs no address when the code is
+  placed. Whatever is called must keep to all of this; generated code does not check it. `placed_code::address` has the
+  address of a function. The reference interpreter is told the addresses with `set_addresses`, and stops with an error
+  if there is no such function at one.
+- An interpreter can therefore be written as one function for each operation, with a table of their addresses. Each ends
+  with a `tail_call_indirect` to the next, so there is no loop, and the stack does not grow.
+- On hardware that has them, functions reachable by address have to start with a landing pad (`endbr64`, `bti c`). The
+  code generators do not write these yet.
 
 **Source positions**: `src N` attaches an opaque 32-bit number to the instructions after it, such as a guest pc or a
 bytecode offset. The finished code comes with a table from code offset to position, for profilers, crash reports and

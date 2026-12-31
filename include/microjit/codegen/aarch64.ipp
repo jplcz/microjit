@@ -133,7 +133,7 @@ private:
     std::uint32_t outgoing = 0;
     bool calls = false;
     for (const ir::instruction &in : f_.instructions()) {
-      if (in.op == opcode::call) { // the arguments of a tail call go where those of this function are
+      if (ir::is_call(in.op)) { // the arguments of a tail call go where those of this function are
         calls = true;
         const std::uint32_t needed = words_on_stack(in.operand_count - 1U);
         outgoing = outgoing < needed ? needed : outgoing;
@@ -992,20 +992,31 @@ private:
     return m_.symbols()[s.index].kind == ir::symbol_kind::internal ? passed_in_registers : 2U;
   }
 
+  /** @brief Where the address of an indirect call is. */
+  [[nodiscard]] place target_address(const ir::instruction &in) const noexcept {
+    return operand(in, in.operand_count - std::size_t{1});
+  }
+
   void call(const ir::instruction &in) noexcept {
     const ir::symbol callee{word(in, 0)};
     if (in.result_count > most_results(callee)) {
       refuse("the call has more results than there are registers for them");
       return;
     }
-    for (std::uint32_t i = 0; i + 1U < in.operand_count; ++i) {
+    for (std::uint32_t i = 0; i < ir::argument_count(in); ++i) {
       const place to = i < passed_in_registers ? in_register(static_cast<reg>(i))
                                                : on_stack(bytes(std::size_t{i} - passed_in_registers));
       add_move(to, operand(in, i + std::size_t{1}));
     }
+    const bool indirect = ir::is_indirect(in.op);
+    if (indirect) {
+      add_move(in_register(work_3), target_address(in)); // no move changes it
+    }
     do_moves();
     const bool external = m_.symbols()[callee.index].kind == ir::symbol_kind::external;
-    if (external) {
+    if (indirect) {
+      e_.call(work_3);
+    } else if (external) {
       const literal l{e_.new_label(), callee};
       const auto added = literals_.try_push_back(l);
       check(added);
@@ -1027,16 +1038,24 @@ private:
   /** @brief Both functions are internal, by the rules of the IR. */
   void tail_call(const ir::instruction &in) noexcept {
     const ir::symbol callee{word(in, 0)};
-    if (words_on_stack(in.operand_count - 1U) > words_on_stack(f_.blocks()[0].shape.parameter_count)) {
+    if (words_on_stack(ir::argument_count(in)) > words_on_stack(f_.blocks()[0].shape.parameter_count)) {
       refuse("the tail call passes more arguments on the stack than its function was given");
       return;
     }
-    for (std::uint32_t i = 0; i + 1U < in.operand_count; ++i) {
+    for (std::uint32_t i = 0; i < ir::argument_count(in); ++i) {
       add_move(given(i), operand(in, i + std::size_t{1}));
+    }
+    const bool indirect = ir::is_indirect(in.op);
+    if (indirect) {
+      add_move(in_register(work_3), target_address(in));
     }
     do_moves();
     epilogue();
-    e_.jump(functions_[callee.index]);
+    if (indirect) {
+      e_.jump(work_3);
+    } else {
+      e_.jump(functions_[callee.index]);
+    }
   }
 
   void ret(const ir::instruction &in) noexcept {
@@ -1098,6 +1117,7 @@ private:
     case opcode::detour:
       return detour(in);
     case opcode::call:
+    case opcode::call_indirect:
       return call(in);
     case opcode::guard:
       return guard(in);
@@ -1112,6 +1132,7 @@ private:
     case opcode::ret:
       return ret(in);
     case opcode::tail_call:
+    case opcode::tail_call_indirect:
       return tail_call(in);
     case opcode::resume:
       return resume(in);

@@ -163,12 +163,34 @@ MICROJIT_API reloco::result<void> interpreter::try_access(const instruction &in)
   return {};
 }
 
+/** @brief The function at @p address, if generated code can call it as it calls @p like. */
+MICROJIT_API reloco::optional<symbol> interpreter::function_at(std::uint64_t address, symbol like) const noexcept {
+  const symbol_info wanted = m_.symbols()[like.index];
+  for (std::uint32_t i = 0; address != 0U && i < addresses_.size() && i < m_.symbols().size(); ++i) {
+    const symbol_info found = m_.symbols()[i];
+    const bool same_way = (found.kind == symbol_kind::internal) == (wanted.kind == symbol_kind::internal);
+    if (addresses_[i] == address && same_way &&
+        detail::same_types(m_.parameters(found.shape), m_.parameters(wanted.shape)) &&
+        detail::same_types(m_.results(found.shape), m_.results(wanted.shape))) {
+      return symbol{i};
+    }
+  }
+  return reloco::nullopt;
+}
+
 MICROJIT_API reloco::result<void> interpreter::try_call_from(const instruction &in) noexcept {
-  const symbol callee{word(in, 0)};
+  symbol callee{word(in, 0)};
+  if (is_indirect(in.op)) {
+    const reloco::optional<symbol> found = function_at(get(word(in, in.operand_count - std::size_t{1})), callee);
+    if (!found) {
+      return reloco::unexpected(reloco::error::invalid_argument);
+    }
+    callee = found.value();
+  }
   const symbol_info info = m_.symbols()[callee.index];
-  RELOCO_RETURN_IF_ERROR(try_collect(in, 1, in.operand_count - std::size_t{1}));
+  RELOCO_RETURN_IF_ERROR(try_collect(in, 1, argument_count(in)));
   if (info.kind != symbol_kind::external) {
-    if (in.op == opcode::tail_call) {
+    if (is_tail_call(in.op)) {
       const std::size_t base = top().base;
       RELOCO_RETURN_IF_ERROR(frames_.try_pop_back());
       RELOCO_RETURN_IF_ERROR(values_.try_resize(base, 0U));
@@ -246,7 +268,9 @@ MICROJIT_API reloco::result<void> interpreter::try_step(const instruction &in) n
   case opcode::store:
     return try_access(in);
   case opcode::call:
+  case opcode::call_indirect:
   case opcode::tail_call:
+  case opcode::tail_call_indirect:
     return try_call_from(in);
   case opcode::source:
     top().at = in.next;

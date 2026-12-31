@@ -104,6 +104,8 @@ func @work(%p: ptr, %n: i32) -> i32 {
   %g = detour.i32 %c, %u, ^slow(3)
   %h, %i = call @helper(%g, %p)
   call @unknown()
+  %h2, %i2 = call_indirect @helper, %y(%h, %p)
+  call_indirect @unknown, 4096()
   guard %i, ^out(%h)
   br_if %i, ^loop(%h), ^dead_end
 ^loop(%m: i32):
@@ -117,6 +119,10 @@ func @work(%p: ptr, %n: i32) -> i32 {
 ^only:
   switch.i64 %w, [], ^end
 ^end:
+  br_if %i, ^end2, ^end3
+^end2:
+  tail_call_indirect @work, %p(%x, %n)
+^end3:
   trap
 slow ^slow(%s: i32) -> i32:
   resume %s
@@ -213,6 +219,10 @@ TEST_F(IrText, SaysWhereAMistakeIs) {
   EXPECT_EQ(refused("  switch.i8 1, ^b\n^b:\n ret 1"), "5:16: expected '['");
   EXPECT_EQ(refused("  switch.i8 1, [2: ^b, 1: ^b], ^b\n^b:\n ret 1"),
             "5:3: the cases of a switch must ascend, as unsigned numbers");
+  EXPECT_EQ(refused("  %x = call_indirect @f, %n(%p, %c, %n)\n  ret 1").substr(0, 2), "5:");
+  EXPECT_EQ(refused("  %x = call_indirect @f(%p, %c, %n)\n  ret 1"), "5:24: expected ','");
+  EXPECT_EQ(refused("  %x = call_indirect @g, %p()\n  ret 1"), "5:22: unknown function");
+  EXPECT_EQ(refused("  tail_call_indirect @f, %p(%p, %c, %n)"), "accepted");
   EXPECT_EQ(refused("  ret 1").substr(0, 8), "accepted");
 }
 

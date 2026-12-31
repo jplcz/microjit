@@ -66,7 +66,7 @@ struct cell {
   if (in.op == opcode::store) {
     return std::uint64_t{1} << f.operands(in)[0];
   }
-  return in.op == opcode::call ? m.symbols()[f.operands(in)[0]].touches.writes & ~read_only : 0U;
+  return is_call(in.op) ? m.symbols()[f.operands(in)[0]].touches.writes & ~read_only : 0U;
 }
 
 /** @brief Which operand of @p in its first target is, if it has targets. */
@@ -462,7 +462,7 @@ private:
       }
       return outside;
     }
-    return in.op == opcode::source || (in.op == opcode::call && m_.symbols_[word(in, 0)].touches.pure());
+    return in.op == opcode::source || (is_call(in.op) && m_.symbols_[word(in, 0)].touches.pure());
   }
 
   // Which cells to keep in values.
@@ -503,7 +503,7 @@ private:
       }
       for (std::uint32_t i = f_.blocks_[b].first; i != none; i = f_.instructions_[i].next) {
         const instruction in = f_.instructions_[i];
-        if (in.op == opcode::call) {
+        if (is_call(in.op)) {
           const effects touched = m_.symbols_[word(in, 0)].touches;
           usable &= ~(touched.reads | touched.writes);
         }
@@ -856,9 +856,7 @@ private:
     const std::uint32_t second = other < in.operand_count ? RELOCO_TRY(try_find_target(in, other, p)) : none;
     words_.clear();
     const bool access = in.op == opcode::load || in.op == opcode::store;
-    const std::size_t raw = access                                                                           ? 2U
-                            : in.op == opcode::call || in.op == opcode::tail_call || in.op == opcode::source ? 1U
-                                                                                                             : 0U;
+    const std::size_t raw = access ? 2U : is_call(in.op) || is_tail_call(in.op) || in.op == opcode::source ? 1U : 0U;
     for (std::size_t k = 0; k < targets; ++k) {
       const std::uint32_t w = k < raw ? word(in, k) : new_values_[word(in, k)];
       RELOCO_RETURN_IF_ERROR(words_.try_push_back(w));

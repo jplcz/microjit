@@ -62,6 +62,9 @@ TEST_F(CodegenX86, Offsets) { microjit_test::check_offsets<x86_64>(); }
 TEST_F(CodegenX86, CallsKeepTheStackAlignedAndCutResults) { microjit_test::check_calls<x86_64>(); }
 TEST_F(CodegenX86, Switches) { microjit_test::check_switches<x86_64>(); }
 TEST_F(CodegenX86, Dispatch) { microjit_test::check_dispatch<x86_64>(); }
+TEST_F(CodegenX86, IndirectCalls) { microjit_test::check_indirect_calls<x86_64>(); }
+TEST_F(CodegenX86, IndirectExternals) { microjit_test::check_indirect_externals<x86_64>(); }
+TEST_F(CodegenX86, ThreadedCode) { microjit_test::check_threaded_code<x86_64>(); }
 TEST_F(CodegenX86, DispatchInMemory) { microjit_test::check_dispatch_in_memory<x86_64>(); }
 TEST_F(CodegenX86, LongFunction) { microjit_test::check_long_function<x86_64>(); }
 TEST_F(CodegenX86, RandomPrograms) {

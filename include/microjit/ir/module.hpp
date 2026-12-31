@@ -62,24 +62,36 @@ enum class opcode : std::uint8_t {
   zext,       ///< `of` is the type of the result, here and in the next two.
   sext,
   trunc,
-  ptradd,    ///< pointer, index; the index is zero-extended.
-  ptradd_s,  ///< The same, sign-extended.
-  load,      ///< region, offset, pointer; with `has_slow` also condition, target.
-  store,     ///< region, offset, value, pointer; with `has_slow` also condition, target.
-  detour,    ///< condition, value, target.
-  call,      ///< symbol, arguments.
-  guard,     ///< condition, target.
-  source,    ///< A position of the frontend's, for what follows.
-  br,        ///< target. This and what follows end a block.
-  br_if,     ///< condition, target, target.
-  switch_,   ///< value, target; then for each case the lower and the upper half of its number, target.
-  ret,       ///< values.
-  tail_call, ///< symbol, arguments.
-  resume,    ///< values.
+  ptradd,             ///< pointer, index; the index is zero-extended.
+  ptradd_s,           ///< The same, sign-extended.
+  load,               ///< region, offset, pointer; with `has_slow` also condition, target.
+  store,              ///< region, offset, value, pointer; with `has_slow` also condition, target.
+  detour,             ///< condition, value, target.
+  call,               ///< symbol, arguments.
+  call_indirect,      ///< The same, and last the address; it is called as the symbol would be.
+  guard,              ///< condition, target.
+  source,             ///< A position of the frontend's, for what follows.
+  br,                 ///< target. This and what follows end a block.
+  br_if,              ///< condition, target, target.
+  switch_,            ///< value, target; then for each case the lower and the upper half of its number, target.
+  ret,                ///< values.
+  tail_call,          ///< symbol, arguments.
+  tail_call_indirect, ///< The same, and last the address.
+  resume,             ///< values.
   trap,
 };
 
 [[nodiscard]] constexpr bool is_terminator(opcode op) noexcept { return op >= opcode::br; }
+
+/** @brief A call that comes back; its first operand is a symbol. */
+[[nodiscard]] constexpr bool is_call(opcode op) noexcept { return op == opcode::call || op == opcode::call_indirect; }
+[[nodiscard]] constexpr bool is_tail_call(opcode op) noexcept {
+  return op == opcode::tail_call || op == opcode::tail_call_indirect;
+}
+/** @brief The last operand is the address to call. */
+[[nodiscard]] constexpr bool is_indirect(opcode op) noexcept {
+  return op == opcode::call_indirect || op == opcode::tail_call_indirect;
+}
 
 /** @brief Attributes of an instruction, `instruction::flags`. */
 enum class attribute : std::uint8_t {
@@ -118,6 +130,12 @@ struct instruction {
   std::uint32_t next = handle<void>::none;
   std::uint32_t parent = 0; ///< The block.
 };
+
+/** @brief How many arguments a call or tail call passes. They start at its operand 1. */
+[[nodiscard]] constexpr std::uint32_t argument_count(const instruction &in) noexcept {
+  const std::uint32_t others = is_indirect(in.op) ? 2U : 1U;
+  return in.operand_count > others ? in.operand_count - others : 0U;
+}
 
 enum class value_kind : std::uint8_t { constant, parameter, result };
 
@@ -393,7 +411,9 @@ void visit_operand_places(reloco::span<const std::uint32_t> words, const instruc
   case opcode::source:
     return;
   case opcode::call:
+  case opcode::call_indirect:
   case opcode::tail_call:
+  case opcode::tail_call_indirect:
     walk.skip(1);
     walk.rest();
     return;
@@ -407,6 +427,16 @@ void visit_operand_places(reloco::span<const std::uint32_t> words, const instruc
 [[nodiscard]] constexpr std::uint64_t case_number(reloco::span<const std::uint32_t> words, std::size_t at) noexcept {
   return words[at - 2U] | static_cast<std::uint64_t>(words[at - 1U]) << 32U;
 }
+
+namespace detail {
+[[nodiscard]] constexpr bool same_types(reloco::span<const type> a, reloco::span<const type> b) noexcept {
+  bool same = a.size() == b.size();
+  for (std::size_t i = 0; same && i < a.size(); ++i) {
+    same = a[i] == b[i];
+  }
+  return same;
+}
+} // namespace detail
 
 /** @brief Where the target after the one at the operand @p at of a `switch_` is; the first, at 1, is the default. */
 [[nodiscard]] constexpr std::size_t next_case(reloco::span<const std::uint32_t> words, std::size_t at) noexcept {

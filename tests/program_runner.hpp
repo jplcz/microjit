@@ -76,6 +76,38 @@ private:
   memory bytes_;
 };
 
+struct external_address {
+  std::string name;
+  std::uint64_t at = 0;
+};
+
+inline std::vector<external_address> external_addresses() {
+  std::vector<external_address> all;
+  RELOCO_UNSAFE("only the numbers are used") {
+    all.push_back({"mix", reinterpret_cast<std::uintptr_t>(mix)});
+    all.push_back({"many", reinterpret_cast<std::uintptr_t>(many)});
+    all.push_back({"touch", reinterpret_cast<std::uintptr_t>(touch)});
+    all.push_back({"look", reinterpret_cast<std::uintptr_t>(look)});
+  }
+  return all;
+}
+
+/// The program for @p seed. Every other one calls its externals by their addresses.
+inline std::string program_for(std::uint32_t seed) {
+  std::string text = random_program(seed).make();
+  if (seed % 2U == 0U) {
+    return text;
+  }
+  for (const external_address &each : external_addresses()) {
+    const std::string by_name = " call @" + each.name + "(";
+    const std::string by_address = " call_indirect @" + each.name + ", " + std::to_string(each.at) + "(";
+    for (std::size_t at = text.find(by_name); at != std::string::npos; at = text.find(by_name, at + 1U)) {
+      text.replace(at, by_name.size(), by_address);
+    }
+  }
+  return text;
+}
+
 /// What `f` of @p m does.
 inline state interpreted(const microjit::ir::module &m, const std::vector<std::uint64_t> &a, const memory &start) {
   namespace ir = microjit::ir;
@@ -99,7 +131,12 @@ inline state interpreted(const microjit::ir::module &m, const std::vector<std::u
         gives[0] = touch(bytes.data(), static_cast<std::uint32_t>(given[1])) ? 1U : 0U;
       }
     };
+    std::vector<std::uint64_t> addresses(m.symbols().size());
+    for (const external_address &each : external_addresses()) {
+      addresses.at(m.find(each.name).value().index) = each.at;
+    }
     ir::interpreter run(m, engine, reloco::default_allocator());
+    run.set_addresses(addresses);
     const auto end = run.try_call(m.find("f").value(), arguments, results, 10000000);
     EXPECT_TRUE(end.has_value());
     EXPECT_EQ(end.value(), ir::outcome::returned);

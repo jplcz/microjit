@@ -74,7 +74,19 @@ numbers call(const ir::module &before, const ir::module &m, const std::string &n
   const ir::signature shape = before.symbols()[callee.index].shape;
   const numbers arguments = split(a, before.parameters(shape));
   numbers parts(m.symbols()[callee.index].shape.result_count);
+  numbers addresses(m.symbols().size());
+  for (const microjit_test::external_address &each : microjit_test::external_addresses()) {
+    const auto found = m.find(each.name);
+    if (found) {
+      addresses.at(found.value().index) = each.at;
+    }
+  }
+  const auto near = m.find("near");
+  if (near) {
+    addresses.at(near.value().index) = 64;
+  }
   ir::interpreter run(m, externals, reloco::default_allocator());
+  run.set_addresses(addresses);
   const auto end = run.try_call(callee, arguments, parts, 10000000);
   EXPECT_TRUE(end.has_value());
   EXPECT_EQ(end.value(), ir::outcome::returned);
@@ -202,6 +214,19 @@ TEST_F(IrLowerLong, UnaryOperations) {
       EXPECT_EQ(call(before, m, unary.at(i), {a}), numbers{expected}) << unary.at(i) << " " << a;
     }
   }
+}
+
+TEST_F(IrLowerLong, IndirectCalls) {
+  const ir::module before = parsed(R"(profile kernel.1
+func @near(%a: i64, %b: i32, %c: i64) -> (i64, i32) { ^e: %x = sub.i64 %a, %c ret %x, %b }
+func @f(%to: ptr, %a: i64) -> (i64, i32) { ^e: %x, %y = call_indirect @near, %to(%a, 7, 5) ret %x, %y }
+func @g(%to: ptr, %a: i64) -> (i64, i32) { ^e: tail_call_indirect @near, %to(3, 8, %a) }
+func @h(%to: ptr, %a: i64) -> i64 { ^e: %x, %y = call_indirect @near, 64(%a, 7, %a) ret %x })");
+  const ir::module m = lowered(before);
+  EXPECT_FALSE(has_long(m));
+  EXPECT_EQ(call(before, m, "f", {64, 0x100000003U}), (numbers{0xFFFFFFFEU, 7}));
+  EXPECT_EQ(call(before, m, "g", {64, 0x100000003U}), (numbers{0xFFFFFFFF00000000U, 8}));
+  EXPECT_EQ(call(before, m, "h", {64, 0x100000003U}), numbers{0});
 }
 
 TEST_F(IrLowerLong, Switches) {
@@ -352,7 +377,7 @@ TEST_F(IrLowerLong, RandomPrograms) {
   const microjit_test::seeds chosen = microjit_test::seeds_to_test(400);
   for (std::uint32_t i = 0; i < chosen.count; ++i) {
     const std::uint32_t seed = chosen.first + i;
-    const std::string text = microjit_test::random_program(seed).make();
+    const std::string text = microjit_test::program_for(seed);
     const ir::module before = parsed(text);
     const ir::module m = lowered(before);
     ir::module better = lowered(before);

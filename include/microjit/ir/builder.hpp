@@ -134,6 +134,15 @@ public:
   /** @brief A call; its results are consecutive values, of which this is the first. */
   // NOLINTNEXTLINE(modernize-use-nodiscard): a call may be wanted for its effects
   MICROJIT_API value call(symbol callee, value_list arguments) noexcept;
+  /**
+   * @brief Calls whatever is at @p address, in the way that @p like is called: with its signature, convention and
+   * effects.
+   *
+   * @p like is an external for functions of the platform's C calling convention, and else an internal function. An
+   * external that is only used for this needs no address when the code is placed.
+   */
+  // NOLINTNEXTLINE(modernize-use-nodiscard): the same
+  MICROJIT_API value call_indirect(symbol like, value address, value_list arguments) noexcept;
   /** @brief Result @p index of the call that gave @p first. */
   [[nodiscard]] static constexpr value result(value first, std::uint32_t index) noexcept {
     return first.valid() ? value{first.index + index} : first;
@@ -157,6 +166,8 @@ public:
   MICROJIT_API void end_switch() noexcept;
   MICROJIT_API void ret(value_list values = {}) noexcept;
   MICROJIT_API void tail_call(symbol callee, value_list arguments) noexcept;
+  /** @brief The same, to @p address, where there is a function like the internal @p like. */
+  MICROJIT_API void tail_call_indirect(symbol like, value address, value_list arguments) noexcept;
   MICROJIT_API void resume(value_list values = {}) noexcept;
   MICROJIT_API void trap() noexcept;
 
@@ -178,6 +189,7 @@ public:
 private:
   MICROJIT_API void fail(reloco::error code, const char *RELOCO_STATIC_STR message) noexcept;
   // An instruction is made by starting it, adding its operands and results, and ending it.
+  [[nodiscard]] MICROJIT_API value call_with(opcode op, symbol callee, value address, value_list arguments) noexcept;
   [[nodiscard]] MICROJIT_API instruction start(opcode op, type t, std::uint8_t sub = 0, attributes flags = {}) noexcept;
   MICROJIT_API void word(std::uint32_t w) noexcept;
   MICROJIT_API void words(value_list values) noexcept;

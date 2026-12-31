@@ -62,11 +62,24 @@ std::string optimized(const std::string &text) {
   return printed(m);
 }
 
-/// Optimizing @p text gives @p better, which nothing can be done about any more.
+/// @p text with all its calls, but not the tail calls, by address.
+std::string by_address(std::string text) {
+  const std::string call = "call @";
+  for (std::size_t at = text.find(call); at != std::string::npos; at = text.find(call, at + 1U)) {
+    if (at == 0U || text.at(at - 1U) != '_') {
+      text.insert(text.find('(', at), ", 64");
+      text.insert(at + 4U, "_indirect");
+    }
+  }
+  return text;
+}
+
+/// Optimizing @p text gives @p better, which nothing can be done about any more. Nor does it matter how calls are made.
 void expect(const std::string &text, const std::string &better) {
   const std::string wanted = printed(parsed(head + better));
   EXPECT_EQ(optimized(text), wanted);
   EXPECT_EQ(optimized(better), wanted);
+  EXPECT_EQ(optimized(by_address(text)), printed(parsed(head + by_address(better))));
 }
 
 /// The same for the body of a function of an `i32`, an `i32`, an `i1` and a pointer.
@@ -105,6 +118,12 @@ TEST_F(IrOptimizer, NothingTwice) {
   expect_body("%x = add.i32 %a, %b %y = add.i32 %b, %a %z = mul.i32 %x, %y ret %z",
               "%x = add.i32 %a, %b %z = mul.i32 %x, %x ret %z");
   expect_body("%x = call @pure(%a) %y = call @pure(%a) %z = sub.i32 %x, %y %w = call @pure(3) ret %z", "ret 0");
+  // The address counts like an argument.
+  expect_body("%x = call_indirect @pure, 64(%a) %y = call_indirect @pure, 64(%a) %z = sub.i32 %x, %y ret %z", "ret 0");
+  const std::string differ =
+      "%x = call_indirect @pure, 56(%a) %y = call_indirect @pure, 72(%a) %w = call @pure(%a) %z = sub.i32 %x, %y "
+      "%v = xor.i32 %z, %w ret %v";
+  expect_body(differ, differ);
   // Not in a block that does not lead here.
   const std::string apart = R"(func @f(%a: i32, %c: i1) -> i32 {
 ^e:
@@ -664,7 +683,7 @@ TEST_F(IrOptimizer, RandomPrograms) {
   std::size_t after = 0;
   for (std::uint32_t i = 0; i < chosen.count; ++i) {
     const std::uint32_t seed = chosen.first + i;
-    const std::string text = microjit_test::random_program(seed).make();
+    const std::string text = microjit_test::program_for(seed);
     const ir::module m = parsed(text);
     ir::module better = parsed(text);
     ir::optimizer_options options;

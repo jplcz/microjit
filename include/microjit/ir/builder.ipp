@@ -231,13 +231,24 @@ MICROJIT_API value builder::detour(value condition, value fast, block slow, valu
 }
 
 MICROJIT_API value builder::call(symbol callee, value_list arguments) noexcept {
-  const instruction in = start(opcode::call, type::i32);
+  return call_with(opcode::call, callee, value{}, arguments);
+}
+
+MICROJIT_API value builder::call_indirect(symbol like, value address, value_list arguments) noexcept {
+  return call_with(opcode::call_indirect, like, address, arguments);
+}
+
+MICROJIT_API value builder::call_with(opcode op, symbol callee, value address, value_list arguments) noexcept {
+  const instruction in = start(op, type::i32);
   if (callee.index >= m_.symbols_.size()) {
     fail(reloco::error::invalid_argument, "a call needs a function of this module");
     return {};
   }
   word(callee.index);
   words(arguments);
+  if (is_indirect(op)) {
+    word(address.index);
+  }
   const signature shape = m_.symbols_[callee.index].shape;
   for (std::size_t i = 0; i < shape.result_count; ++i) {
     gives(m_.types_[std::size_t{shape.first} + shape.parameter_count + i]);
@@ -312,6 +323,14 @@ MICROJIT_API void builder::tail_call(symbol callee, value_list arguments) noexce
   const instruction in = start(opcode::tail_call, type::i32);
   word(callee.index);
   words(arguments);
+  end(in);
+}
+
+MICROJIT_API void builder::tail_call_indirect(symbol like, value address, value_list arguments) noexcept {
+  const instruction in = start(opcode::tail_call_indirect, type::i32);
+  word(like.index);
+  words(arguments);
+  word(address.index);
   end(in);
 }
 

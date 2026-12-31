@@ -185,7 +185,7 @@ protected:
       need(b.shape.result_count);
     }
     for (const ir::instruction &in : f_.instructions()) {
-      const bool calls = in.op == ir::opcode::call || in.op == ir::opcode::tail_call;
+      const bool calls = ir::is_call(in.op) || ir::is_tail_call(in.op);
       need(calls && in.operand_count > most_direct ? in.operand_count : 0U);
     }
     passed_at_ = outgoing;

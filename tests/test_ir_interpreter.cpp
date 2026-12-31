@@ -172,6 +172,48 @@ slow ^nothing:
   EXPECT_EQ(run(text, {0, 0}), (numbers{10, 20})); // an access that is not made does no harm
 }
 
+TEST_F(IrInterpreter, IndirectCalls) {
+  const module m = parsed(R"(profile kernel.1
+external @twice(i32) -> i32
+external @c(i32) -> i32
+func @f(%to: ptr, %n: i32) -> i32 { ^e: %x = call_indirect @one, %to(%n) %y = add.i32 %x, 100 ret %y }
+func @g(%to: ptr, %n: i32) -> i32 { ^e: tail_call_indirect @one, %to(%n) }
+func @h(%to: ptr, %n: i32) -> i32 { ^e: %x = call_indirect @c, %to(%n) ret %x }
+func @one(%n: i32) -> i32 { ^e: %x = add.i32 %n, 1 ret %x }
+func @two(%n: i32) -> i32 { ^e: %x = add.i32 %n, 2 ret %x }
+func @wide(%n: i64) -> i32 { ^e: ret 0 }
+func host @back(%n: i32) -> i32 { ^e: %x = add.i32 %n, 3 ret %x }
+)");
+  auto engine = [&](symbol callee, reloco::span<const std::uint64_t> given, reloco::span<std::uint64_t> results) {
+    EXPECT_EQ(callee, m.find("twice").value());
+    results[0] = 2U * given[0];
+  };
+  numbers addresses(m.symbols().size());
+  std::uint64_t next = 1000;
+  for (const std::string &name :
+       {std::string("twice"), std::string("one"), std::string("two"), std::string("wide"), std::string("back")}) {
+    addresses.at(m.find(name).value().index) = next++;
+  }
+  interpreter machine(m, engine, reloco::default_allocator());
+  machine.set_addresses(addresses);
+  auto calls = [&](const std::string &name, std::uint64_t to) {
+    numbers results(1);
+    const numbers arguments{to, 7};
+    const auto end = machine.try_call(m.find(name).value(), arguments, results, 100);
+    return end ? static_cast<int>(results.at(0)) : -1;
+  };
+  EXPECT_EQ(calls("f", 1001), 108);
+  EXPECT_EQ(calls("f", 1002), 109);
+  EXPECT_EQ(calls("g", 1002), 9);
+  EXPECT_EQ(calls("h", 1000), 14);
+  EXPECT_EQ(calls("h", 1004), 10); // C++ may call it, and so may what calls like C++
+  EXPECT_EQ(calls("f", 1003), -1); // takes something else
+  EXPECT_EQ(calls("f", 1000), -1); // is called in another way
+  EXPECT_EQ(calls("h", 1001), -1);
+  EXPECT_EQ(calls("g", 0), -1);
+  EXPECT_EQ(calls("g", 5), -1);
+}
+
 TEST_F(IrInterpreter, RefusesOtherNumbersOfArguments) {
   const module m = parsed("profile kernel.1 external @x() func @f(%a: i32) { ^e: ret }");
   interpreter machine(m, no_externals, reloco::default_allocator());

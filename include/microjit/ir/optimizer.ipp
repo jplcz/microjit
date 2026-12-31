@@ -1218,6 +1218,7 @@ private:
       learn(word(in, 0), b, true);
       return {};
     case opcode::call:
+    case opcode::call_indirect:
       if (!m_.symbols_[word(in, 0)].touches.pure()) {
         forget(writes_of(m_, f_, in, read_only_));
         return {};
@@ -1491,8 +1492,8 @@ private:
     stack_.clear();
     for (std::uint32_t i = f_.blocks_[b].first; i != none; i = next(i)) {
       const opcode op = f_.instructions_[i].op;
-      const bool matters = op == opcode::store || op == opcode::load || op == opcode::call || op == opcode::guard ||
-                           op == opcode::detour;
+      const bool matters =
+          op == opcode::store || op == opcode::load || is_call(op) || op == opcode::guard || op == opcode::detour;
       if (matters && !gone(i)) {
         RELOCO_RETURN_IF_ERROR(stack_.try_push_back(i));
       }
@@ -1501,7 +1502,7 @@ private:
     for (std::size_t k = stack_.size(); k-- > 0U;) {
       const std::uint32_t i = stack_[k];
       const instruction in = f_.instructions_[i];
-      if (in.op == opcode::call) {
+      if (is_call(in.op)) {
         const std::uint64_t reads = m_.symbols_[word(in, 0)].touches.reads;
         expect_if([&](const cell &each) { return ((reads >> each.where) & 1U) == 0U; });
       } else if (in.op == opcode::guard || in.op == opcode::detour || in.flags.contains(attribute::has_slow)) {
@@ -1543,6 +1544,7 @@ private:
     case opcode::load:
       return in.flags.intersects(attribute::volatile_ | attribute::has_slow);
     case opcode::call:
+    case opcode::call_indirect:
       return !m_.symbols_[word(in, 0)].touches.pure();
     default:
       return in.op == opcode::store || in.op >= opcode::detour;

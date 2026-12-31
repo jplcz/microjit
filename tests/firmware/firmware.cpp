@@ -367,6 +367,75 @@ void check_calls(const traits::context_type &context, reloco::allocator_ref allo
   }
 }
 
+// The same calls by name and by address: structs in memory, pairs of registers, and arguments on the stack.
+constexpr const char *indirect_calls = R"ir(profile kernel.1
+region @t
+external @small(i32, i32) -> (i32, i32)
+external @mixed(i32, i64, i32, i64, i32, i64, i32) -> (i32, i64, i32)
+external @split(i32, i64, i64, i64, i64) -> i64
+func @sum(%a: i32, %b: i64, %c: i32, %d: i64, %e: i32) -> i64 {
+^e:
+  %f = zext.i64 %a
+  %g = mul.i64 %b, 3
+  %h = zext.i64 %c
+  %i = add.i64 %f, %g
+  %j = sub.i64 %i, %d
+  %k = mul.i64 %j, %h
+  %l = zext.i64 %e
+  %m = xor.i64 %k, %l
+  ret %m
+}
+func @turn(%t: ptr, %a: i64, %b: i32, %c: i64, %d: i32, %e: i64) -> i64 {
+^e:
+  %next = load.ptr @t, %t + 12
+  tail_call_indirect @sum, %next(%d, %c, %b, %a, %d)
+}
+func host @by_name(%t: ptr, %a: i32, %b: i64) -> i64 {
+^e:
+  %c = trunc.i32 %b
+  %x, %y = call @small(%a, %c)
+  %p, %q, %r = call @mixed(%x, %b, %y, 77, %a, %b, %c)
+  %s = call @split(%p, %q, %b, 5, %q)
+  %u = call @sum(%r, %s, %x, %q, %y)
+  %v = call @turn(%t, %u, %a, %q, %c, %b)
+  %w = xor.i64 %v, %s
+  ret %w
+}
+func host @by_address(%t: ptr, %a: i32, %b: i64) -> i64 {
+^e:
+  %f0 = load.ptr @t, %t
+  %f1 = load.ptr @t, %t + 4
+  %f2 = load.ptr @t, %t + 8
+  %f3 = load.ptr @t, %t + 12
+  %f4 = load.ptr @t, %t + 16
+  %c = trunc.i32 %b
+  %x, %y = call_indirect @small, %f0(%a, %c)
+  %p, %q, %r = call_indirect @mixed, %f1(%x, %b, %y, 77, %a, %b, %c)
+  %s = call_indirect @split, %f2(%p, %q, %b, 5, %q)
+  %u = call_indirect @sum, %f3(%r, %s, %x, %q, %y)
+  %v = call_indirect @turn, %f4(%t, %u, %a, %q, %c, %b)
+  %w = xor.i64 %v, %s
+  ret %w
+}
+)ir";
+
+void check_indirect_calls(const traits::context_type &context, reloco::allocator_ref alloc) noexcept {
+  const ir::module m = read(indirect_calls, 0, alloc);
+  const reloco::array<external, 3> externals{
+      {{"small", address(make_small)}, {"mixed", address(make_mixed)}, {"split", address(split)}}};
+  using type = std::uint64_t (*)(const std::uintptr_t *, std::uint32_t, std::uint64_t);
+  for (const bool all : {false, true}) {
+    const placed_code<backend> placed = place(context, m, all, externals, 0, alloc);
+    const auto at = [&](reloco::string_view name) noexcept { return placed.address(m.find(name).value()); };
+    const reloco::array<std::uintptr_t, 5> table{
+        {address(make_small), address(make_mixed), address(split), at("sum"), at("turn")}};
+    const std::uint64_t expected = reinterpret_cast<type>(at("by_name"))(table.data(), 7, 0x123456789ABCDEFU);
+    if (expected == 0U || reinterpret_cast<type>(at("by_address"))(table.data(), 7, 0x123456789ABCDEFU) != expected) {
+      fail("a call by address differs from that by name", 0);
+    }
+  }
+}
+
 /// Branches over more code than the short ones of RISC-V reach. The function is `long_function` of make_programs.cpp.
 void check_long_function(const traits::context_type &context, reloco::allocator_ref alloc) noexcept {
   const ir::module m = read(long_function, 0, alloc);
@@ -397,6 +466,7 @@ extern "C" RELOCO_UNSAFE_ATTR(
     const std::size_t before = heap.free_bytes();
     const traits::context_type context(address(code_memory), sizeof code_memory);
     check_calls(context, alloc);
+    check_indirect_calls(context, alloc);
     check_long_function(context, alloc);
     check_edges(context, false, alloc);
     check_edges(context, true, alloc);

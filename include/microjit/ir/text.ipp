@@ -17,10 +17,32 @@ inline constexpr reloco::array<reloco::string_view, 10> cond_names{
     {"eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge"}};
 inline constexpr reloco::array<reloco::string_view, 4> overflow_names{
     {"sadd_overflow", "ssub_overflow", "smul_overflow", "umul_overflow"}};
-inline constexpr reloco::array<reloco::string_view, 24> opcode_names{
-    {"",      "",      "icmp",   "",         "add_carry", "sub_borrow", "select",    "zext",
-     "sext",  "trunc", "ptradd", "ptradd_s", "load",      "store",      "detour",    "call",
-     "guard", "src",   "br",     "br_if",    "switch",    "ret",        "tail_call", "resume"}};
+inline constexpr reloco::array<reloco::string_view, 26> opcode_names{{"",
+                                                                      "",
+                                                                      "icmp",
+                                                                      "",
+                                                                      "add_carry",
+                                                                      "sub_borrow",
+                                                                      "select",
+                                                                      "zext",
+                                                                      "sext",
+                                                                      "trunc",
+                                                                      "ptradd",
+                                                                      "ptradd_s",
+                                                                      "load",
+                                                                      "store",
+                                                                      "detour",
+                                                                      "call",
+                                                                      "call_indirect",
+                                                                      "guard",
+                                                                      "src",
+                                                                      "br",
+                                                                      "br_if",
+                                                                      "switch",
+                                                                      "ret",
+                                                                      "tail_call",
+                                                                      "tail_call_indirect",
+                                                                      "resume"}};
 inline constexpr reloco::array<type, 8> all_types{
     {type::i1, type::i8, type::i16, type::i32, type::i64, type::f32, type::f64, type::ptr}};
 inline constexpr reloco::array<group, 8> all_groups{{group::base, group::long_, group::atomic, group::atomic_long,
@@ -324,6 +346,14 @@ private:
       out_.write("@");
       out_.write(m_.name(m_.symbols()[words[0]]));
       arguments(words.subspan(1, words.size() - 1U));
+      return;
+    case opcode::call_indirect:
+    case opcode::tail_call_indirect:
+      out_.write("@");
+      out_.write(m_.name(m_.symbols()[words[0]]));
+      out_.write(", ");
+      operand(words[words.size() - 1U]);
+      arguments(words.subspan(1, words.size() - 2U));
       return;
     case opcode::guard:
       operand(words[0]);
@@ -983,7 +1013,8 @@ private:
     return b;
   }
 
-  [[nodiscard]] symbol callee() noexcept {
+  /** @brief A function and its arguments, which go into `list_`. With @p indirect, `address_` comes in between. */
+  [[nodiscard]] symbol callee(bool indirect) noexcept {
     const text_site at = in_.here();
     const reloco::string_view name = in_.name('@', "expected the name of a function");
     if (!in_.ok()) {
@@ -994,6 +1025,10 @@ private:
     if (!known) {
       in_.fail(at, "unknown function");
       return {};
+    }
+    if (indirect) {
+      in_.comma();
+      address_ = operand(type::ptr);
     }
     const signature shape = build_.owner().symbols()[known.value().index].shape;
     arguments(shape);
@@ -1238,13 +1273,22 @@ private:
       return true;
     }
     if (name == "call") {
-      const symbol to = callee();
+      const symbol to = callee(false);
       build_.call(to, span_of(list_));
       return true;
     }
     if (name == "tail_call") {
-      const symbol to = callee();
+      const symbol to = callee(false);
       build_.tail_call(to, span_of(list_));
+      return true;
+    }
+    if (name == "call_indirect" || name == "tail_call_indirect") {
+      const symbol like = callee(true);
+      if (name == "call_indirect") {
+        build_.call_indirect(like, address_, span_of(list_));
+      } else {
+        build_.tail_call_indirect(like, address_, span_of(list_));
+      }
       return true;
     }
     if (name == "src") {
@@ -1340,6 +1384,7 @@ private:
   reloco::vector<text_site> block_sites_;
   reloco::vector<text_site> sites_; ///< Of each instruction.
   reloco::vector<microfmt::token> results_;
+  value address_;                    ///< Of an indirect call.
   reloco::vector<value> list_;       ///< The arguments read last.
   reloco::vector<value> first_list_; ///< Those before, for `br_if` and `switch`.
   reloco::vector<switch_case> cases_;

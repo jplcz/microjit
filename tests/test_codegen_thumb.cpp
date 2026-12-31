@@ -364,6 +364,9 @@ TEST_F(CodegenThumb, CallsKeepTheStackAlignedAndCutResults) {
 
 TEST_F(CodegenThumb, Switches) { microjit_test::check_switches<thumb>(); }
 TEST_F(CodegenThumb, Dispatch) { microjit_test::check_dispatch<thumb>(); }
+TEST_F(CodegenThumb, IndirectCalls) { microjit_test::check_indirect_calls<thumb>(); }
+TEST_F(CodegenThumb, IndirectExternals) { microjit_test::check_indirect_externals<thumb>(); }
+TEST_F(CodegenThumb, ThreadedCode) { microjit_test::check_threaded_code<thumb>(); }
 TEST_F(CodegenThumb, DispatchInMemory) { microjit_test::check_dispatch_in_memory<thumb>(); }
 
 // So many calls that the addresses of the externals cannot all be after the function.
@@ -399,7 +402,7 @@ TEST_F(CodegenThumb, LongCodeAfterACall) {
 void compare_with_interpreter(std::uint32_t first, std::uint32_t count) {
   for (std::uint32_t i = 0; i < count; ++i) {
     const std::uint32_t seed = first + i;
-    const std::string text = microjit_test::random_program(seed).make();
+    const std::string text = microjit_test::program_for(seed);
     const ir::module m = parsed(text);
     ir::module better = parsed(text);
     ASSERT_TRUE(ir::try_optimize(better, reloco::default_allocator()).has_value());

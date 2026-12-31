@@ -41,8 +41,10 @@ public:
     require(f_.values()[index].of == expected, "an operand has the wrong type");
   }
 
-  void values_of(reloco::span<const type> expected) noexcept {
-    require(words_.size() - at_ == expected.size(), "the number of values does not match");
+  /** @brief @p after more operands follow the values. */
+  void values_of(reloco::span<const type> expected, std::size_t after = 0) noexcept {
+    const std::size_t left = words_.size() - at_;
+    require(left >= after && left - after == expected.size(), "the number of values does not match");
     for (std::size_t i = 0; i < expected.size() && ok(); ++i) {
       value_of(expected[i]);
     }
@@ -173,8 +175,11 @@ inline void check_call(operand_checker &check, const module &m, const function &
     return;
   }
   const symbol_info &callee = m.symbols()[index];
-  check.values_of(m.parameters(callee.shape));
-  if (in.op == opcode::call) {
+  check.values_of(m.parameters(callee.shape), is_indirect(in.op) ? 1U : 0U);
+  if (is_indirect(in.op)) {
+    check.value_of(type::ptr);
+  }
+  if (is_call(in.op)) {
     check.require(callee.kind != symbol_kind::host, "generated code cannot call a host function");
     check.require(gives(f, in, m.results(callee.shape)), "the call gives other results");
     return;
@@ -182,13 +187,8 @@ inline void check_call(operand_checker &check, const module &m, const function &
   const symbol_info &self = m.symbols()[f.self().index];
   check.require(callee.kind == symbol_kind::internal && self.kind == symbol_kind::internal,
                 "a tail call is between internal functions");
-  const reloco::span<const type> theirs = m.results(callee.shape);
-  const reloco::span<const type> ours = m.results(self.shape);
-  bool same = theirs.size() == ours.size();
-  for (std::size_t i = 0; same && i < ours.size(); ++i) {
-    same = theirs[i] == ours[i];
-  }
-  check.require(same, "a tail call needs a function with the same results");
+  check.require(same_types(m.results(callee.shape), m.results(self.shape)),
+                "a tail call needs a function with the same results");
 }
 
 inline void check_switch(operand_checker &check, type t) noexcept {
@@ -312,9 +312,11 @@ MICROJIT_API const char *RELOCO_STATIC_STR check_instruction(const module &m, co
     check.results(detail::gives(f, in, t));
     break;
   case opcode::call:
+  case opcode::call_indirect:
     detail::check_call(check, m, f, in);
     break;
   case opcode::tail_call:
+  case opcode::tail_call_indirect:
     detail::check_call(check, m, f, in);
     check.results(in.result_count == 0U);
     break;

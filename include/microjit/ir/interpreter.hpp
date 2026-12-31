@@ -29,6 +29,7 @@
 #include <reloco/function_ref.hpp>
 #include <reloco/int_ops.hpp>
 #include <reloco/lifetime.hpp>
+#include <reloco/optional.hpp>
 #include <reloco/span.hpp>
 #include <reloco/vector.hpp>
 
@@ -60,9 +61,19 @@ public:
       : m_(m), externals_(externals), frames_(alloc), values_(alloc), moved_(alloc), given_(alloc) {}
 
   /**
+   * @brief Says where the functions are, by symbol, for indirect calls. The numbers only have to differ; 0 is none.
+   *
+   * @p addresses must stay until the last run.
+   */
+  void set_addresses(reloco::span<const std::uint64_t> addresses RELOCO_LIFETIME_CAPTURE_BY_THIS) noexcept {
+    addresses_ = addresses;
+  }
+
+  /**
    * @brief Calls the function @p callee. At most @p steps instructions are run, those of its callees included.
    *
-   * `invalid_argument` if @p callee is no function with a body or the numbers of arguments or results do not match.
+   * `invalid_argument` if @p callee is no function with a body or the numbers of arguments or results do not match,
+   * or if an indirect call finds no function that is called in this way at its address.
    * `allocation_failed` if memory runs out, in the middle of the run.
    */
   [[nodiscard]] MICROJIT_API reloco::result<outcome> try_call(symbol callee,
@@ -95,11 +106,13 @@ private:
   [[nodiscard]] MICROJIT_API reloco::result<void> try_go_to(const instruction &in, std::size_t at) noexcept;
   [[nodiscard]] MICROJIT_API reloco::result<void> try_access(const instruction &in) noexcept;
   [[nodiscard]] MICROJIT_API reloco::result<void> try_call_from(const instruction &in) noexcept;
+  [[nodiscard]] MICROJIT_API reloco::optional<symbol> function_at(std::uint64_t address, symbol like) const noexcept;
   MICROJIT_API void compute(const instruction &in) noexcept;
   [[nodiscard]] MICROJIT_API reloco::result<void> try_step(const instruction &in) noexcept;
 
   const module &m_;
   external_handler externals_;
+  reloco::span<const std::uint64_t> addresses_;
   reloco::vector<frame> frames_;
   reloco::vector<std::uint64_t> values_; ///< Of all frames.
   reloco::vector<std::uint64_t> moved_;  ///< Arguments and results on their way: they are all read before any is set.

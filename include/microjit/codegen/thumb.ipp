@@ -182,6 +182,8 @@ private:
   // --- The frame. Above it are the registers that were pushed ---
 
   [[nodiscard]] place result_address() const noexcept { return own_word(0); }
+  /** @brief The address of an indirect call, while its arguments take all registers. */
+  [[nodiscard]] place call_address() const noexcept { return own_word(returns_struct(f_.self()) ? 1U : 0U); }
   /** @brief The arguments that this function was given on the stack. */
   [[nodiscard]] place incoming(std::size_t i) const noexcept { return on_stack(frame_ + bytes(pushed_ + i)); }
   /** @brief The word @p i of the arguments that this function was given. */
@@ -191,18 +193,23 @@ private:
 
   void lay_out_frame() noexcept {
     std::size_t outgoing = 0;
+    bool keeps_address = false;
     for (const ir::instruction &in : f_.instructions()) {
-      if (in.op != opcode::call) {
-        continue; // the arguments of a tail call go where those of this function are
+      if (!ir::is_call(in.op) && !ir::is_tail_call(in.op)) {
+        continue;
       }
       const ir::symbol callee{word(in, 0)};
+      keeps_address = keeps_address || (ir::is_indirect(in.op) && place_arguments(callee) >= passed_in_registers);
+      if (!ir::is_call(in.op)) {
+        continue; // the arguments of a tail call go where those of this function are
+      }
       const std::uint32_t arguments = words_on_stack(place_arguments(callee));
       const std::uint32_t results = returns_struct(callee) ? place_results(callee) : 0U;
       const std::size_t needed = std::size_t{arguments} + arguments % 2U + results;
       outgoing = outgoing < needed ? needed : outgoing;
     }
     outgoing += outgoing % 2U;
-    std::size_t size = arrange_stack(outgoing, returns_struct(f_.self()) ? 1U : 0U);
+    std::size_t size = arrange_stack(outgoing, (returns_struct(f_.self()) ? 1U : 0U) + (keeps_address ? 1U : 0U));
     kept_ = reg_list{static_cast<std::uint16_t>(homes_.used() & homes.kept)};
     pushed_ = count_ones(kept_.bits) + std::size_t{1}; // lr too, which is a register to work with
     size += (size + pushed_) % 2U;                     // always a multiple of 8 bytes
@@ -1046,28 +1053,42 @@ private:
 
   // --- Calls ---
 
-  /** @brief Moves the arguments of a call to where @p callee takes them; @p in_place are its words on the stack. */
-  void pass_to(const ir::instruction &in, ir::symbol callee, bool in_place) noexcept {
-    static_cast<void>(place_arguments(callee));
-    for (std::uint32_t i = 0; i + 1U < in.operand_count && !failed_; ++i) {
+  /** @brief Moves the arguments of a call to where @p callee takes them; @p in_place are its words on the stack.
+   * Returns the register with the address of an indirect call. */
+  [[nodiscard]] reg pass_to(const ir::instruction &in, ir::symbol callee, bool in_place) noexcept {
+    const std::uint32_t count = place_arguments(callee);
+    for (std::uint32_t i = 0; i < ir::argument_count(in) && !failed_; ++i) {
       const std::uint32_t at = words_[i];
       const place to = at < passed_in_registers ? in_register(static_cast<reg>(at))
                        : in_place               ? incoming(at - passed_in_registers)
                                                 : on_stack(bytes(at - passed_in_registers));
       add_move(to, operand(in, i + std::size_t{1}));
     }
+    if (!ir::is_indirect(in.op)) {
+      do_moves();
+      return work;
+    }
+    const bool is_free = count < passed_in_registers; // the last of the registers for arguments; no move changes it
+    add_move(is_free ? in_register(work_3) : call_address(), operand(in, in.operand_count - std::size_t{1}));
     do_moves();
+    if (is_free) {
+      return work_3;
+    }
+    copy(work, call_address());
+    return work;
   }
 
   /** @brief The results are in r0 to r3 after it, or else in memory from the returned word of the frame on. */
   [[nodiscard]] std::uint32_t call_with(const ir::instruction &in, ir::symbol callee) noexcept {
     const std::uint32_t words = place_arguments(callee);
     const std::uint32_t area = words_on_stack(words) + words_on_stack(words) % 2U;
-    pass_to(in, callee, false);
+    const reg address = pass_to(in, callee, false);
     if (returns_struct(callee)) {
       e_.alu(alu_op::add, flags::any, reg::r0, reg::sp, static_cast<std::uint32_t>(bytes(area)));
     }
-    if (m_.symbols()[callee.index].kind == ir::symbol_kind::external) {
+    if (ir::is_indirect(in.op)) {
+      e_.call(address);
+    } else if (m_.symbols()[callee.index].kind == ir::symbol_kind::external) {
       const literal l{e_.new_label(), callee};
       const auto added = literals_.try_push_back(l);
       check(added);
@@ -1111,9 +1132,13 @@ private:
       refuse("the tail call passes more arguments on the stack than its function was given");
       return;
     }
-    pass_to(in, callee, true);
+    const reg address = pass_to(in, callee, true);
     epilogue(reg::lr);
-    e_.jump(functions_[callee.index]);
+    if (ir::is_indirect(in.op)) {
+      e_.jump(address);
+    } else {
+      e_.jump(functions_[callee.index]);
+    }
   }
   void ret(const ir::instruction &in) noexcept {
     const std::uint32_t words = place_results(f_.self());
@@ -1200,6 +1225,7 @@ private:
     case opcode::detour:
       return detour(in);
     case opcode::call:
+    case opcode::call_indirect:
       return call(in);
     case opcode::guard:
       return guard(in);
@@ -1214,6 +1240,7 @@ private:
     case opcode::ret:
       return ret(in);
     case opcode::tail_call:
+    case opcode::tail_call_indirect:
       return tail_call(in);
     case opcode::resume:
       return resume(in);

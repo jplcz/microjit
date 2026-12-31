@@ -104,6 +104,9 @@ template <class Target> void check_source_positions() {
   return static_cast<std::uint32_t>(frame % 16U) | 0xABCD0000U;
 }
 
+/// Has something above the 16 bits that generated code expects.
+[[gnu::noinline]] inline std::uint32_t garbage(std::uint32_t n) { return n ^ 0xABCD1234U; }
+
 /// A module, and its code in executable memory.
 template <class Target> class compiled {
 public:
@@ -121,6 +124,7 @@ public:
     set(externals, "touch", address(touch));
     set(externals, "look", address(look));
     set(externals, "misaligned", address(misaligned));
+    set(externals, "garbage", address(garbage));
     placed_.emplace_back(microjit::codegen::placed_code<backend>::try_place(context_, code.value(), externals).value());
   }
 
@@ -665,6 +669,143 @@ func host @run(%p: ptr) -> i32 {
   EXPECT_EQ(c.template function<std::uint32_t(void *)>("run")(state.data()), 6U);
 }
 
+/// Where a function of generated code, or of C++, can be called: what the code expects in a `ptr`.
+template <class F> std::uint64_t address_of(F *f) {
+  std::uint64_t at = 0;
+  RELOCO_UNSAFE("only the number counts") { at = reinterpret_cast<std::uintptr_t>(f); }
+  return at;
+}
+
+/// Each call through an address does what the same call by name does, with 0 to 12 arguments of two sizes, and with
+/// few and many values that are needed after it.
+template <class Target> void check_indirect_calls() {
+  for (unsigned count = 0; count <= 12U; ++count) {
+    std::string parameters;
+    std::string passed; // in another order, so that arguments of a tail call change places
+    std::string mixed;
+    std::string sum = "%s0 = xor.i64 77, 5\n";
+    for (unsigned i = 0; i < count; ++i) {
+      const std::string n = std::to_string(i);
+      const bool is_long = i % 3U != 1U;
+      const unsigned other = i % 3U == 1U ? i : (i + 3U < count ? i + 3U : i % 3U);
+      const std::string comma = i == 0U ? std::string() : std::string(", ");
+      parameters += ", %a" + n + (is_long ? std::string(": i64") : std::string(": i32"));
+      passed += comma + "%a" + std::to_string(other);
+      mixed += comma + (is_long ? std::string("%x") : std::string("%y")) + std::to_string(i % 5U);
+      sum += "%w" + n + (is_long ? std::string(" = add.i64 0, %a") : std::string(" = zext.i64 %a")) + n + "\n";
+      sum += "%m" + n + " = mul.i64 %s" + n + ", 1000003\n";
+      sum += "%s" + std::to_string(i + 1U) + " = xor.i64 %m" + n + ", %w" + n + "\n";
+    }
+    const std::string own = parameters.empty() ? std::string() : parameters.substr(2);
+    for (const unsigned kept : {0U, 4U, 14U}) {
+      std::string start = "^e:\n%g = load.ptr @t, %t\n%h = load.ptr @t, %t + 8\n";
+      for (unsigned i = 0; i < (kept < 5U ? 5U : kept); ++i) {
+        const std::string n = std::to_string(i);
+        start += "%x" + n + " = mul.i64 %v, " + std::to_string(2U * i + 3U) + "\n%y" + n + " = trunc.i32 %x" + n + "\n";
+      }
+      std::string end = "%z0 = add.i64 %r, %q\n";
+      for (unsigned i = 0; i < kept; ++i) {
+        const std::string n = std::to_string(i);
+        end += "%z" + std::to_string(i + 1U) + " = add.i64 %z" + n + ", %x" + n + "\n";
+      }
+      end += "ret %z" + std::to_string(kept) + " }\n";
+      const std::string comma = count == 0U ? std::string() : std::string(", ");
+      std::string text = "profile kernel.1\nregion @t\n";
+      text += "func @like(" + own + ") -> i64 { ^e:\n" + sum + "ret %s" + std::to_string(count) + " }\n";
+      text += "func @by_name(%to: ptr" + parameters + ") -> i64 { ^e: tail_call @like(" + passed + ") }\n";
+      text +=
+          "func @by_address(%to: ptr" + parameters + ") -> i64 { ^e: tail_call_indirect @like, %to(" + passed + ") }\n";
+      text += "func host @direct(%t: ptr, %v: i64) -> i64 {\n" + start + "%r = call @like(" + mixed +
+              ")\n%q = call @by_name(%g" + comma + mixed + ")\n" + end;
+      text += "func host @indirect(%t: ptr, %v: i64) -> i64 {\n" + start + "%r = call_indirect @like, %g(" + mixed +
+              ")\n%q = call_indirect @by_address, %h(%g" + comma + mixed + ")\n" + end;
+      const compiled<Target> c(text);
+      using type = std::uint64_t(void *, std::uint64_t);
+      std::vector<std::uint64_t> table{address_of(c.template function<void()>("like")),
+                                       address_of(c.template function<void()>("by_address"))};
+      for (const std::uint64_t v : {std::uint64_t{1}, std::uint64_t{0x123456789ABCDEF}}) {
+        ASSERT_EQ(c.template function<type>("indirect")(table.data(), v),
+                  c.template function<type>("direct")(table.data(), v))
+            << count << " arguments, " << kept << " kept";
+      }
+    }
+  }
+}
+
+/// Functions of C++, whose names are only used for how they are called: they have no address when code is placed.
+template <class Target> void check_indirect_externals() {
+  const std::string start = "(%t: ptr, %a: i64, %b: i32) -> i64 {\n^e:\n%c = trunc.i16 %b\n%d = trunc.i8 %a\n"
+                            "%e = icmp.ult.i32 %b, 9\n%m = load.ptr @t, %t\n%n = load.ptr @t, %t + 8\n"
+                            "%o = load.ptr @t, %t + 16\n";
+  const std::string end = "%s = zext.i64 %r\n%u = zext.i64 %l\n%v = add.i64 %h, %s\n%w = mul.i64 %v, %i\n"
+                          "%x = add.i64 %w, %u ret %x }\n";
+  const std::string arguments = "(%a, %b, %c, %d, %e, 5, %a, %b, 6)\n";
+  const std::string text =
+      "profile kernel.1\nregion @t\nexternal @mix(i32, i64) -> i64\nexternal @garbage(i32) -> i16\n"
+      "external @many(i64, i32, i16, i8, i1, i64, i64, i32, i64) -> (i64, i32)\n"
+      "external @like_mix(i32, i64) -> i64\nexternal @like_garbage(i32) -> i16\n"
+      "external @like_many(i64, i32, i16, i8, i1, i64, i64, i32, i64) -> (i64, i32)\n"
+      "func host @direct" +
+      start + "%h, %r = call @many" + arguments + "%i = call @mix(%b, %a)\n%l = call @garbage(%b)\n" + end +
+      "func host @indirect" + start + "%h, %r = call_indirect @like_many, %n" + arguments +
+      "%i = call_indirect @like_mix, %m(%b, %a)\n%l = call_indirect @like_garbage, %o(%b)\n" + end;
+  const compiled<Target> c(text);
+  using type = std::uint64_t(void *, std::uint64_t, std::uint32_t);
+  std::vector<std::uint64_t> table{address_of(mix), address_of(many), address_of(garbage)};
+  for (const std::uint32_t b : {3U, 0x89ABCDEFU}) {
+    EXPECT_EQ(c.template function<type>("indirect")(table.data(), 0x123456789ABCDEF, b),
+              c.template function<type>("direct")(table.data(), 0x123456789ABCDEF, b));
+  }
+}
+
+/// An interpreter without a loop: each operation goes to the next by its address, and the stack does not grow.
+template <class Target> void check_threaded_code() {
+  const compiled<Target> c(R"(profile kernel.1
+region @code readonly
+region @table readonly
+func host @run(%pc: ptr, %table: ptr, %n: i32) -> i32 {
+^e:
+  %r = call @add(%pc, %table, %n, 0)
+  ret %r
+}
+func @add(%pc: ptr, %table: ptr, %n: i32, %sum: i32) -> i32 {
+^e:
+  %sum2 = add.i32 %sum, %n
+  %op = load.i8 @code, %pc
+  %pc2 = ptradd %pc, i32 1
+  %offset = zext.i32 %op
+  %at = shl.i32 %offset, 3
+  %entry = ptradd %table, %at
+  %next = load.ptr @table, %entry
+  tail_call_indirect @add, %next(%pc2, %table, %n, %sum2)
+}
+func @again(%pc: ptr, %table: ptr, %n: i32, %sum: i32) -> i32 {
+^e:
+  %n2 = sub.i32 %n, 1
+  %more = icmp.ne.i32 %n2, 0
+  %to = load.ptr @table, %table
+  %end = load.ptr @table, %table + 16
+  %next = select.ptr %more, %to, %end
+  %back = ptradd_s %pc, i32 -2
+  tail_call_indirect @add, %next(%back, %table, %n2, %sum)
+}
+func @stop(%pc: ptr, %table: ptr, %n: i32, %sum: i32) -> i32 {
+^e:
+  ret %sum
+})");
+  std::vector<unsigned char> code{0, 1, 2};
+  std::vector<std::uint64_t> table{address_of(c.template function<void()>("add")),
+                                   address_of(c.template function<void()>("again")),
+                                   address_of(c.template function<void()>("stop"))};
+  std::uint32_t expected = 0; // `add` runs twice in a round: from the table's first entry, and from `again` or `run`
+  for (std::uint32_t n = 1000000; n > 0U; --n) {
+    expected += 2U * n;
+  }
+  EXPECT_EQ(
+      c.template function<std::uint32_t(void *, void *, std::uint32_t)>("run")(code.data(), table.data(), 1000000),
+      expected);
+}
+
 // The addresses of the externals are far from most calls.
 template <class Target> void check_long_function() {
   std::string text = "profile kernel.1\nexternal @mix(i32, i64) -> i64\nfunc host @f(%x0: i64) -> i64 {\n^e:\n";
@@ -684,7 +825,7 @@ template <class Target, class OptionsFor> void check_random_programs(std::uint32
   const seeds chosen = seeds_to_test(most);
   for (std::uint32_t i = 0; i < chosen.count; ++i) {
     const std::uint32_t seed = chosen.first + i;
-    const std::string text = random_program(seed).make();
+    const std::string text = program_for(seed);
     const ir::module m = parsed(text);
     ir::module better = parsed(text);
     ASSERT_TRUE(ir::try_optimize(better, reloco::default_allocator()).has_value());

@@ -214,7 +214,7 @@ private:
     std::size_t outgoing = 0;
     bool calls = false;
     for (const ir::instruction &in : f_.instructions()) {
-      if (in.op != opcode::call) {
+      if (!ir::is_call(in.op)) {
         continue; // the arguments of a tail call go where those of this function are
       }
       calls = true;
@@ -1223,14 +1223,18 @@ private:
     return count > (is_internal(s) ? passed_in_registers : 2U);
   }
 
-  /** @brief Moves the arguments of a call to where @p callee takes them; @p in_place are its words on the stack. */
+  /** @brief Moves the arguments of a call to where @p callee takes them, and the address of an indirect
+   * one to `work_3`; @p in_place are its words on the stack. */
   void pass_to(const ir::instruction &in, ir::symbol callee, bool in_place) noexcept {
     static_cast<void>(place_arguments(callee));
-    for (std::uint32_t i = 0; i + 1U < in.operand_count && !failed_; ++i) {
+    for (std::uint32_t i = 0; i < ir::argument_count(in) && !failed_; ++i) {
       const std::uint32_t at = words_[i];
       const place to =
           at < passed_in_registers || in_place ? given(at) : on_stack(bytes(std::size_t{at} - passed_in_registers));
       add_move(to, operand(in, i + std::size_t{1}));
+    }
+    if (ir::is_indirect(in.op)) {
+      add_move(in_register(work_3), operand(in, in.operand_count - std::size_t{1})); // no move changes it
     }
     do_moves();
   }
@@ -1250,7 +1254,9 @@ private:
       const address at = reach(reg::sp, bytes(area), work);
       e_.alu(op_imm::add, reg::a0, at.base, at.offset);
     }
-    if (m_.symbols()[callee.index].kind == ir::symbol_kind::external) {
+    if (ir::is_indirect(in.op)) {
+      e_.call(work_3);
+    } else if (m_.symbols()[callee.index].kind == ir::symbol_kind::external) {
       const literal l{e_.new_label(), callee};
       const auto added = literals_.try_push_back(l);
       check(added);
@@ -1282,7 +1288,11 @@ private:
     }
     pass_to(in, callee, true);
     epilogue();
-    e_.jump_to_function(functions_[callee.index], work);
+    if (ir::is_indirect(in.op)) {
+      e_.jump(work_3);
+    } else {
+      e_.jump_to_function(functions_[callee.index], work);
+    }
   }
 
   void ret(const ir::instruction &in) noexcept {
@@ -1357,6 +1367,7 @@ private:
     case opcode::detour:
       return detour(in);
     case opcode::call:
+    case opcode::call_indirect:
       return call(in);
     case opcode::guard:
       return guard(in);
@@ -1371,6 +1382,7 @@ private:
     case opcode::ret:
       return ret(in);
     case opcode::tail_call:
+    case opcode::tail_call_indirect:
       return tail_call(in);
     case opcode::resume:
       return resume(in);

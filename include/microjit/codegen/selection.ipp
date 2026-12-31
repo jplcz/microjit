@@ -37,7 +37,7 @@ MICROJIT_API reloco::result<void> selection::try_count(const ir::function &f) no
     for (std::uint32_t i = b.first; i != none; i = f.instructions()[i].next) {
       const ir::instruction in = f.instructions()[i];
       writes_before_[i] = writes;
-      const bool may_write = in.op == ir::opcode::store || in.op == ir::opcode::call || in.op == ir::opcode::detour ||
+      const bool may_write = in.op == ir::opcode::store || ir::is_call(in.op) || in.op == ir::opcode::detour ||
                              in.flags.contains(ir::attribute::has_slow);
       writes += may_write ? 1U : 0U;
       ir::visit_operands(f, in, [&](ir::value v) { ++uses_[v.index]; }, [](ir::block, std::uint32_t) {});

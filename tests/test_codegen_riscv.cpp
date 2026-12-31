@@ -87,6 +87,9 @@ TEST_F(CodegenRiscv, Offsets) { microjit_test::check_offsets<riscv64>(); }
 TEST_F(CodegenRiscv, CallsKeepTheStackAlignedAndCutResults) { microjit_test::check_calls<riscv64>(); }
 TEST_F(CodegenRiscv, Switches) { microjit_test::check_switches<riscv64>(); }
 TEST_F(CodegenRiscv, Dispatch) { microjit_test::check_dispatch<riscv64>(); }
+TEST_F(CodegenRiscv, IndirectCalls) { microjit_test::check_indirect_calls<riscv64>(); }
+TEST_F(CodegenRiscv, IndirectExternals) { microjit_test::check_indirect_externals<riscv64>(); }
+TEST_F(CodegenRiscv, ThreadedCode) { microjit_test::check_threaded_code<riscv64>(); }
 TEST_F(CodegenRiscv, DispatchInMemory) { microjit_test::check_dispatch_in_memory<riscv64>(); }
 TEST_F(CodegenRiscv, LongFunction) { microjit_test::check_long_function<riscv64>(); }
 TEST_F(CodegenRiscv, RandomPrograms) {

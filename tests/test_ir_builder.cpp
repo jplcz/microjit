@@ -217,6 +217,47 @@ TEST_F(IrBuilder, RefusesWrongSwitches) {
   });
 }
 
+TEST_F(IrBuilder, IndirectCalls) {
+  const types pair{type::ptr, type::i32};
+  const types word{type::i32};
+  const symbol like = add("like", pair, word);
+  const symbol other = add("other", pair, {});
+  const symbol outside = add("outside", {}, {}, symbol_kind::host);
+  const symbol self = add("caller", pair, word);
+  builder build(m, self);
+  const value at = build.parameter(0);
+  const value got = build.call_indirect(like, at, {at, build.parameter(1)});
+  build.tail_call_indirect(like, at, {at, got});
+  EXPECT_STREQ(wrong(build), "");
+  const function &f = m.functions()[m.symbols()[self.index].body];
+  EXPECT_EQ(argument_count(f.instructions()[0]), 2U);
+  EXPECT_EQ(f.operands(f.instructions()[0])[3], at.index); // the address is behind the arguments
+
+  const value number = value{};
+  refuses("an operand is not a value of this function", [&](builder &b) {
+    b.call_indirect(other, number, {b.parameter(0), b.parameter(2)});
+    b.ret();
+  });
+  refuses("an operand has the wrong type", [&](builder &b) {
+    b.call_indirect(other, b.parameter(2), {b.parameter(0), b.parameter(2)});
+    b.ret();
+  });
+  refuses("the number of values does not match", [&](builder &b) {
+    b.call_indirect(other, b.parameter(0), {b.parameter(0)});
+    b.ret();
+  });
+  refuses("generated code cannot call a host function", [&](builder &b) {
+    b.call_indirect(outside, b.parameter(0), {});
+    b.ret();
+  });
+  refuses("a call needs a function of this module",
+          [](builder &b) { b.call_indirect(symbol{99}, b.parameter(0), {}); });
+  refuses("a call needs a function of this module",
+          [](builder &b) { b.tail_call_indirect(symbol{99}, b.parameter(0), {}); });
+  refuses("a tail call needs a function with the same results",
+          [&](builder &b) { b.tail_call_indirect(like, b.parameter(0), {b.parameter(0), b.parameter(2)}); });
+}
+
 TEST_F(IrBuilder, RefusesMistakes) {
   const symbol host = add("host", {}, {}, symbol_kind::host);
   const types word{type::i32};

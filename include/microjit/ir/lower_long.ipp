@@ -547,7 +547,9 @@ private:
     case opcode::trunc:
       return convert(in, all[0]);
     case opcode::call:
+    case opcode::call_indirect:
     case opcode::tail_call:
+    case opcode::tail_call_indirect:
       return call(in, all);
     case opcode::guard: {
       const value condition = low(all[0]);
@@ -809,10 +811,15 @@ private:
   void call(const instruction &in, words all) noexcept {
     collect(all.subspan(1));
     const symbol callee{all[0]};
-    if (in.op == opcode::tail_call) {
-      return b_.tail_call(callee, reloco::span<const value>(list_));
+    // The address of an indirect call is the last in the list, and has one half.
+    reloco::span<const value> given(list_);
+    const bool indirect = is_indirect(in.op) && !given.empty();
+    const value address = indirect ? given[given.size() - 1U] : value{};
+    given = given.subspan(0, given.size() - (indirect ? 1U : 0U));
+    if (is_tail_call(in.op)) {
+      return indirect ? b_.tail_call_indirect(callee, address, given) : b_.tail_call(callee, given);
     }
-    const value first = b_.call(callee, reloco::span<const value>(list_));
+    const value first = indirect ? b_.call_indirect(callee, address, given) : b_.call(callee, given);
     std::uint32_t at = 0;
     for (std::uint32_t i = 0; i < in.result_count; ++i) {
       const bool is_long = type_of(in.first_result + i) == type::i64;
