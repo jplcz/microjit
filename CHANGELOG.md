@@ -9,6 +9,7 @@
 - `ir/interpreter.hpp`: the reference interpreter, which runs verified IR without generating code.
 - `os/linux.hpp`: the OS backend for Linux programs.
 - `arch/x86_64/encoder.hpp`: machine code for x86-64.
+- `arch/thumb/encoder.hpp`: machine code for Cortex-M from Armv7-M on, in the shortest form.
 - `ir/optimizer.hpp`: an optimizer for any target. It folds constants, shares results, forwards loads and stores by
   region, and removes dead code, stores, branches and block parameters. It moves what does not change out of loops, and
   keeps cells of regions that are declared `private` in values while a loop runs.

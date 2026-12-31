@@ -30,6 +30,7 @@ foreach(variant header_only shared)
         test_ir_profile.cpp
         test_ir_text.cpp
         test_os_backend.cpp
+        test_thumb_encoder.cpp
         test_x86_64_encoder.cpp
     )
     set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)

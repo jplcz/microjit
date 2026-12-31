@@ -15,6 +15,7 @@
  */
 
 #include <microjit/arch/arch.hpp>
+#include <microjit/arch/thumb/encoder.hpp>
 #include <microjit/arch/x86_64/encoder.hpp>
 #include <microjit/codegen/allocation.hpp>
 #include <microjit/codegen/machine_code.hpp>
