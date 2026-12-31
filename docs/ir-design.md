@@ -10,7 +10,7 @@ SPDX-License-Identifier: BSD-2-Clause
 (`eval.hpp`), the module with its builder and verifier (`module.hpp`, `builder.hpp`, `verifier.hpp`), the text format
 (`text.hpp`), the reference interpreter (`interpreter.hpp`) and an optimizer (`optimizer.hpp`). `microjit/codegen/` has
 the code generators for x86-64, AArch64, RISC-V (64 and 32 bits) and Cortex-M. Still missing in these are floating
-point, atomics, `ptrtoint` and `inttoptr`, `stack_slot`, link slots and builder variables.
+point, atomics, link slots and builder variables.
 The rest is a proposal.
 [Section 14](#14-decisions) lists what is decided and what is still open.
 
@@ -217,7 +217,7 @@ shows that the case cannot occur.
 | `fcvt.T` | Between `f32` and `f64` |
 | `sitofp.T` `uitofp.T` | Integer to float, rounded to nearest even |
 | `fptosi.T` `fptoui.T` | Float to integer, toward zero. Out of range gives the nearest limit, NaN gives 0 |
-| `ptrtoint.T` `inttoptr` | For frontends that need host addresses as numbers |
+| `ptrtoint.T` `inttoptr` | Addresses as numbers, and back: cut or zero-extended, as the sizes need. `i64` holds any address |
 
 ### Floating point
 
@@ -378,9 +378,12 @@ the store of another thread.
 locks refuses it. Load-reserved/store-conditional has no equivalent; a guest's is done by a helper or with
 `atomic_cmpxchg`.
 
-**Stack**: `stack_slot` declares a fixed-size, aligned area of the function's frame, and `stack_addr` gives its address:
-for results that helpers return through memory. There is no dynamic allocation. A compile option limits the frame size,
-and a function that exceeds it is refused, because kernel stacks are small.
+**Stack**: `%s = stack_slot 24, align 8` gives the address of a fixed-size, aligned area in the function's frame, for
+instance for results that helpers return through memory. It belongs in the entry block, so there is one area for each
+call, however often blocks run. The memory is there until the function returns or leaves by a tail call, which must not
+pass the address on; what it contains at first is not defined. Accesses to it name a region like all others. The
+alignment is at most 16, on Cortex-M 8, as the stack has no more there. There is no dynamic allocation. A compile option
+limits the frame size, and a function that exceeds it is refused, because kernel stacks are small.
 
 **Page faults**: a frontend may let the MMU find device and bad addresses instead of comparing, by leaving those pages
 unmapped. A host fault at the access then has to continue in a slow or exit block:
@@ -695,10 +698,10 @@ operand   = "%" name [ "+" integer ] | [ type ] integer | "sym" "@" name | "@" n
 comment   = ";" to the end of the line
 ```
 
-- Integers are decimal or hexadecimal, and may be negative. Float constants are written as their bits
-  (`0x3f800000`), so that no text has two readings and the parser needs no floating point. A constant takes its type
-  from its position. Where that does not tell (the operand of `zext`, `sext` and `trunc`, the index of `ptradd`), the
-  type is written in front: `zext.i64 i8 255`.
+- Integers are decimal or hexadecimal, and may be negative. Float constants are written as their bits (`0x3f800000`), so
+  that no text has two readings and the parser needs no floating point. A constant takes its type from its position.
+  Where that does not tell (the operand of `zext`, `sext`, `trunc` and `inttoptr`, the index of `ptradd`), the type is
+  written in front: `zext.i64 i8 255`.
 - Blocks, functions and externals may be used before they are defined. A value must be defined earlier in the text, so
   that one pass is enough. The printer orders blocks accordingly.
 - Names consist of letters, digits, `_`, `.` and `$`. Those of values and blocks belong to the text: the IR in memory

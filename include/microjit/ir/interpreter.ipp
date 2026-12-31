@@ -106,13 +106,13 @@ MICROJIT_API std::uint64_t interpreter::get(std::uint32_t v) const noexcept {
 
 /** @brief Starts the function @p body, whose arguments are in `moved_`, with the first instruction. */
 MICROJIT_API reloco::result<void> interpreter::try_enter(std::uint32_t body) noexcept {
-  frame f;
+  frame f(frames_.get_allocator());
   f.body = body;
   f.at = m_.functions()[body].blocks()[0].first;
   f.base = values_.size();
   const std::size_t size = RELOCO_TRY(reloco::checked_add(f.base, m_.functions()[body].values().size()));
   RELOCO_RETURN_IF_ERROR(values_.try_resize(size, 0U));
-  RELOCO_RETURN_IF_ERROR(frames_.try_push_back(f));
+  RELOCO_RETURN_IF_ERROR(frames_.try_push_back(std::move(f)));
   spread(m_.functions()[body].blocks()[0].first_parameter);
   return {};
 }
@@ -232,10 +232,14 @@ MICROJIT_API void interpreter::compute(const instruction &in) noexcept {
     break;
   case opcode::zext:
   case opcode::trunc:
+  case opcode::ptrtoint:
     r = eval_zext(first, in.of, a);
     break;
   case opcode::sext:
     r = eval_sext(first, in.of, a);
+    break;
+  case opcode::inttoptr:
+    r = eval_zext(first, detail::bits_of(type::ptr), a);
     break;
   case opcode::ptradd:
     r = eval(int_op::add, first, a, b);
@@ -261,6 +265,36 @@ MICROJIT_API void interpreter::compute(const instruction &in) noexcept {
   top().at = in.next;
 }
 
+/** @brief The first `stack_slot` of a call makes the memory for all, since that must not move afterwards. */
+MICROJIT_API reloco::result<void> interpreter::try_add_slot(const instruction &in) noexcept {
+  const auto end_of = [](std::size_t used, std::uint32_t size, std::uint32_t alignment) noexcept {
+    const std::size_t start = used + (alignment - used % alignment) % alignment;
+    return reloco::checked_add(start, std::size_t{size});
+  };
+  if (top().slots.empty()) {
+    std::size_t all = 0;
+    for (std::uint32_t i = top().at; i != handle<void>::none; i = running().instructions()[i].next) {
+      const instruction each = running().instructions()[i];
+      if (each.op == opcode::stack_slot) {
+        all = RELOCO_TRY(end_of(all, word(each, 0), word(each, 1)));
+      }
+    }
+    slot_bytes garbage;
+    garbage.bytes.fill(0xA5);
+    RELOCO_RETURN_IF_ERROR(top().slots.try_resize(all / most_slot_alignment + 1U, garbage));
+  }
+  const std::uint32_t size = word(in, 0);
+  const std::size_t end = RELOCO_TRY(end_of(top().used, size, word(in, 1)));
+  std::uint64_t start = 0;
+  RELOCO_UNSAFE("only the number is used, and the frame keeps the memory") {
+    start = reinterpret_cast<std::uintptr_t>(top().slots.data());
+  }
+  set(in.first_result, start + end - size);
+  top().used = end;
+  top().at = in.next;
+  return {};
+}
+
 /** @brief Runs @p in, unless it is `ret` or `trap`. */
 MICROJIT_API reloco::result<void> interpreter::try_step(const instruction &in) noexcept {
   switch (in.op) {
@@ -272,6 +306,8 @@ MICROJIT_API reloco::result<void> interpreter::try_step(const instruction &in) n
   case opcode::tail_call:
   case opcode::tail_call_indirect:
     return try_call_from(in);
+  case opcode::stack_slot:
+    return try_add_slot(in);
   case opcode::source:
     top().at = in.next;
     return {};

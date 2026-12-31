@@ -216,6 +216,25 @@ TEST_F(IrLowerLong, UnaryOperations) {
   }
 }
 
+TEST_F(IrLowerLong, AddressesAsNumbers) {
+  const ir::module before = parsed(R"(profile kernel.1
+region @s
+func @f(%v: i64) -> i64 {
+^e:
+  %x = stack_slot 8, align 8
+  store.i64 @s, %v, %x
+  %y = load.i64 @s, %x
+  ret %y
+}
+func @g(%n: i64) -> i64 { ^e: %p = inttoptr %n %m = ptrtoint.i64 %p ret %m }
+func @h(%n: i64) -> i8 { ^e: %p = inttoptr %n %m = ptrtoint.i8 %p ret %m })");
+  const ir::module m = lowered(before);
+  EXPECT_FALSE(has_long(m));
+  EXPECT_EQ(call(before, m, "f", {0x123456789ABCDEFU}), numbers{0x123456789ABCDEFU});
+  EXPECT_EQ(call(before, m, "g", {0x123456789ABCDEFU}), numbers{0x89ABCDEFU}); // an address has 32 bits there
+  EXPECT_EQ(call(before, m, "h", {0x123456789ABCDEFU}), numbers{0xEFU});
+}
+
 TEST_F(IrLowerLong, IndirectCalls) {
   const ir::module before = parsed(R"(profile kernel.1
 func @near(%a: i64, %b: i32, %c: i64) -> (i64, i32) { ^e: %x = sub.i64 %a, %c ret %x, %b }

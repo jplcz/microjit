@@ -25,6 +25,7 @@
 #include <microjit/ir/type.hpp>
 
 #include <reloco/allocator.hpp>
+#include <reloco/array.hpp>
 #include <reloco/error.hpp>
 #include <reloco/function_ref.hpp>
 #include <reloco/int_ops.hpp>
@@ -82,11 +83,18 @@ public:
                                                               std::uint64_t steps) noexcept;
 
 private:
-  struct frame {
+  /** @brief A piece of the stack slots, with their greatest alignment. */
+  struct alignas(most_slot_alignment) slot_bytes {
+    reloco::array<std::uint8_t, most_slot_alignment> bytes{};
+  };
+  struct RELOCO_OWNER frame {
+    explicit frame(reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept : slots(alloc) {}
     std::uint32_t body = 0;                    ///< The function.
     std::uint32_t at = 0;                      ///< The instruction that is run next or, in a caller, waits.
     std::uint32_t detour = handle<void>::none; ///< The instruction that entered the slow block.
     std::size_t base = 0;                      ///< Where its values start.
+    std::size_t used = 0;                      ///< How much of `slots` has been given out.
+    reloco::vector<slot_bytes> slots;
   };
 
   [[nodiscard]] frame &top() noexcept RELOCO_LIFETIMEBOUND { return frames_[frames_.size() - 1U]; }
@@ -107,6 +115,7 @@ private:
   [[nodiscard]] MICROJIT_API reloco::result<void> try_access(const instruction &in) noexcept;
   [[nodiscard]] MICROJIT_API reloco::result<void> try_call_from(const instruction &in) noexcept;
   [[nodiscard]] MICROJIT_API reloco::optional<symbol> function_at(std::uint64_t address, symbol like) const noexcept;
+  [[nodiscard]] MICROJIT_API reloco::result<void> try_add_slot(const instruction &in) noexcept;
   MICROJIT_API void compute(const instruction &in) noexcept;
   [[nodiscard]] MICROJIT_API reloco::result<void> try_step(const instruction &in) noexcept;
 

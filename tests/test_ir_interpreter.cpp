@@ -172,6 +172,54 @@ slow ^nothing:
   EXPECT_EQ(run(text, {0, 0}), (numbers{10, 20})); // an access that is not made does no harm
 }
 
+// Each call has its own memory, which stays where it is while more calls are made.
+TEST_F(IrInterpreter, StackSlots) {
+  const std::string text = R"(profile kernel.1
+region @s
+func @f(%n: i32) -> i32 {
+^e:
+  %one = stack_slot 1, align 1
+  %a = stack_slot 12, align 8
+  %b = stack_slot 4, align 16
+  store.i8 @s, 1, %one
+  store.i32 @s, %n, %a
+  store.i32 @s, 5, %b
+  %more = icmp.ne.i32 %n, 0
+  br_if %more, ^deeper, ^end(0)
+^deeper:
+  %m = sub.i32 %n, 1
+  %below = call @f(%m)
+  br ^end(%below)
+^end(%r: i32):
+  %x = load.i32 @s, %a
+  %y = load.i32 @s, %b
+  %na = ptrtoint.i32 %a
+  %nb = ptrtoint.i32 %b
+  %ra = and.i32 %na, 7
+  %rb = and.i32 %nb, 15
+  %s1 = add.i32 %x, %y
+  %s2 = add.i32 %s1, %ra
+  %s3 = add.i32 %s2, %rb
+  %s4 = add.i32 %s3, %r
+  ret %s4
+})";
+  EXPECT_EQ(run(text, {100}), (numbers{100U * 101U / 2U + 101U * 5U}));
+}
+
+TEST_F(IrInterpreter, AddressesAsNumbers) {
+  const std::string text = R"(profile kernel.1
+func @f(%p: ptr, %n: i8) -> (i8, i1, ptr, ptr) {
+^e:
+  %a = ptrtoint.i8 %p
+  %b = ptrtoint.i1 %p
+  %c = ptrtoint.i64 %p
+  %d = inttoptr %c
+  %e = inttoptr %n
+  ret %a, %b, %d, %e
+})";
+  EXPECT_EQ(run(text, {0x12345679, 0xF0}), (numbers{0x79, 1, 0x12345679, 0xF0}));
+}
+
 TEST_F(IrInterpreter, IndirectCalls) {
   const module m = parsed(R"(profile kernel.1
 external @twice(i32) -> i32

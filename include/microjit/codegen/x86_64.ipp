@@ -136,7 +136,7 @@ public:
                      reloco::span<const label> functions RELOCO_LIFETIMEBOUND, const x86_64_options &options,
                      machine_code &out RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept
       : e_(e), m_(m), f_(f), functions_(functions), options_(options), out_(out), chosen_(alloc), homes_(alloc),
-        blocks_(alloc), moves_(alloc), stubs_(alloc), sites_(alloc), first_site_(alloc) {}
+        blocks_(alloc), moves_(alloc), stubs_(alloc), sites_(alloc), first_site_(alloc), areas_(alloc) {}
 
   [[nodiscard]] reloco::expected<void, ir::problem> try_generate() noexcept {
     const auto selected = chosen_.try_compute(f_, what_instructions_do());
@@ -194,6 +194,20 @@ private:
     return count > most_direct ? count : 0U;
   }
 
+  /** @brief Adds the stack slots to a frame of @p words, and returns the words in all. */
+  [[nodiscard]] std::size_t with_areas(std::size_t words) noexcept {
+    const auto all = areas_.try_arrange(f_, words, 8U);
+    if (all) {
+      return all.value();
+    }
+    if (all.error() == reloco::error::out_of_range) {
+      refuse("the function needs more stack than allowed");
+    } else {
+      fail(all.error(), "out of memory");
+    }
+    return words;
+  }
+
   void lay_out_frame() noexcept {
     std::size_t outgoing = 0;
     std::size_t passing = 0;
@@ -218,12 +232,12 @@ private:
     saved_at_ = passed_at_ + passing;
     spare_at_ = saved_at_ + (has_slow ? 17U : 0U); // 16 registers and the number of a site
     slots_at_ = spare_at_ + (homes_.slots() > 0U ? 1U : 0U);
-    std::size_t size = slots_at_ + homes_.slots();
+    std::size_t size = with_areas(slots_at_ + homes_.slots());
     pushed_ = 0;
     for (std::uint32_t left = homes_.used() & homes.kept; left != 0U; left &= left - 1U) {
       ++pushed_;
     }
-    if (calls) {
+    if (calls || areas_.alignment() > 0U) {
       size += (size + pushed_ + 1U) % 2U; // with the return address, a multiple of 16 bytes
     }
     if (size > options_.most_frame / 8U) {
@@ -1037,7 +1051,7 @@ private:
       if (in.of != type::i64) {
         e_.zero_extend(width_of(in.of), x, x);
       }
-    } else if (in.op == opcode::trunc) {
+    } else if (in.op == opcode::trunc || (in.op == opcode::ptrtoint && in.of != type::i64)) {
       copy(x, operand(in, 0));
       if (in.of == type::i1) {
         e_.alu(alu_op::and_, width::w32, x, 1);
@@ -1058,6 +1072,14 @@ private:
     } else if (from != type::i64) {
       e_.sign_extend(width_of(from), width::w64, x, x);
     }
+  }
+
+  /** @brief The address of memory in the frame. */
+  void stack_slot(const ir::instruction &in) noexcept {
+    const place to = result(in);
+    const reg x = to.where == place::kind::reg ? to.in : reg::rax;
+    e_.load_address(width::w64, x, memory{reg::rsp, static_cast<std::int32_t>(areas_.take())});
+    copy(to, in_register(x));
   }
 
   void pointer(const ir::instruction &in) noexcept {
@@ -1446,7 +1468,11 @@ private:
     case opcode::zext:
     case opcode::sext:
     case opcode::trunc:
+    case opcode::ptrtoint:
+    case opcode::inttoptr:
       return convert(in);
+    case opcode::stack_slot:
+      return stack_slot(in);
     case opcode::ptradd:
     case opcode::ptradd_s:
       return pointer(in);
@@ -1539,7 +1565,8 @@ private:
   reloco::vector<stub> stubs_;
   reloco::vector<site> sites_;
   reloco::vector<std::uint32_t> first_site_; ///< By block.
-  std::size_t passed_at_ = 0;                ///< In words, as the next three.
+  stack_areas areas_;
+  std::size_t passed_at_ = 0; ///< In words, as the next three.
   std::size_t saved_at_ = 0;
   std::size_t spare_at_ = 0;
   std::size_t slots_at_ = 0;

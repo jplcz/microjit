@@ -191,6 +191,15 @@ inline void check_call(operand_checker &check, const module &m, const function &
                 "a tail call needs a function with the same results");
 }
 
+inline void check_stack_slot(operand_checker &check, const instruction &in) noexcept {
+  const std::uint32_t size = check.word();
+  const std::uint32_t alignment = check.word();
+  check.require(in.parent == 0U, "a stack slot belongs in the entry block");
+  check.require(size > 0U && size <= most_slot_size, "the size of a stack slot is from 1 to 1048576");
+  check.require(alignment > 0U && alignment <= most_slot_alignment && (alignment & (alignment - 1U)) == 0U,
+                "the alignment of a stack slot is 1, 2, 4, 8 or 16");
+}
+
 inline void check_switch(operand_checker &check, type t) noexcept {
   check.integers_only(t);
   check.value_of(t);
@@ -289,6 +298,20 @@ MICROJIT_API const char *RELOCO_STATIC_STR check_instruction(const module &m, co
   case opcode::trunc:
     detail::check_conversion(check, f, in);
     check.results(detail::gives(f, in, t));
+    break;
+  case opcode::ptrtoint:
+    check.integers_only(t);
+    check.value_of(type::ptr);
+    check.results(detail::gives(f, in, t));
+    break;
+  case opcode::inttoptr:
+    check.integers_only(t); // `of` is the type of the operand
+    check.value_of(t);
+    check.results(detail::gives(f, in, type::ptr));
+    break;
+  case opcode::stack_slot:
+    detail::check_stack_slot(check, in);
+    check.results(detail::gives(f, in, type::ptr));
     break;
   case opcode::ptradd:
   case opcode::ptradd_s:

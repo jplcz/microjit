@@ -706,6 +706,9 @@ private:
     case opcode::sext:
     case opcode::trunc:
       return try_simplify_conversion(i, in);
+    case opcode::ptrtoint:
+    case opcode::inttoptr:
+      return there_and_back(i, in);
     case opcode::ptradd:
     case opcode::ptradd_s:
       return try_simplify_ptradd(i, in);
@@ -1091,6 +1094,16 @@ private:
     return false;
   }
 
+  /** @brief Undoes the opposite conversion, where that cannot have cut anything, however many bits an address has. */
+  [[nodiscard]] bool there_and_back(std::uint32_t i, const instruction &in) noexcept {
+    const bool to_number = in.op == opcode::ptrtoint;
+    const reloco::optional<instruction> inner = made_by(word(in, 0), to_number ? opcode::inttoptr : opcode::ptrtoint);
+    if (!inner || inner.value().of != in.of || (in.of == type::i64) == to_number) {
+      return false;
+    }
+    return becomes(i, word(inner.value(), 0));
+  }
+
   void simplify_access(std::uint32_t i) noexcept {
     instruction in = f_.instructions_[i];
     const std::uint32_t pointer = in.op == opcode::load ? 2U : 3U;
@@ -1213,6 +1226,8 @@ private:
       return try_reuse_store(i, in);
     case opcode::detour:
       forget(effects_[word(in, 2)]);
+      return {};
+    case opcode::stack_slot: // each is another one
       return {};
     case opcode::guard:
       learn(word(in, 0), b, true);

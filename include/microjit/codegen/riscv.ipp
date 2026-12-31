@@ -1084,11 +1084,21 @@ private:
     if (in.op == opcode::sext) {
       extend_sign(from, x, a);
       tidy(in.of, x);
-    } else if (in.op == opcode::trunc) {
+    } else if (in.op == opcode::trunc || in.op == opcode::ptrtoint) {
       cut(in.of, x, a);
     } else {
       extend(from, x, a);
     }
+    copy(to, in_register(x));
+  }
+
+  /** @brief The address of memory in the frame. */
+  void stack_slot(const ir::instruction &in) noexcept {
+    const place to = result(in);
+    const reg x = last_register(to);
+    const std::uint32_t offset = take_area();
+    const address at = reach(reg::sp, offset, work);
+    e_.alu(op_imm::add, x, at.base, at.offset);
     copy(to, in_register(x));
   }
 
@@ -1357,7 +1367,11 @@ private:
     case opcode::zext:
     case opcode::sext:
     case opcode::trunc:
+    case opcode::ptrtoint:
+    case opcode::inttoptr:
       return convert(in);
+    case opcode::stack_slot:
+      return stack_slot(in);
     case opcode::ptradd:
     case opcode::ptradd_s:
       return pointer(in);

@@ -17,32 +17,12 @@ inline constexpr reloco::array<reloco::string_view, 10> cond_names{
     {"eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge"}};
 inline constexpr reloco::array<reloco::string_view, 4> overflow_names{
     {"sadd_overflow", "ssub_overflow", "smul_overflow", "umul_overflow"}};
-inline constexpr reloco::array<reloco::string_view, 26> opcode_names{{"",
-                                                                      "",
-                                                                      "icmp",
-                                                                      "",
-                                                                      "add_carry",
-                                                                      "sub_borrow",
-                                                                      "select",
-                                                                      "zext",
-                                                                      "sext",
-                                                                      "trunc",
-                                                                      "ptradd",
-                                                                      "ptradd_s",
-                                                                      "load",
-                                                                      "store",
-                                                                      "detour",
-                                                                      "call",
-                                                                      "call_indirect",
-                                                                      "guard",
-                                                                      "src",
-                                                                      "br",
-                                                                      "br_if",
-                                                                      "switch",
-                                                                      "ret",
-                                                                      "tail_call",
-                                                                      "tail_call_indirect",
-                                                                      "resume"}};
+inline constexpr reloco::array<reloco::string_view, 29> opcode_names{
+    {"",           "",     "icmp",  "",         "add_carry", "sub_borrow",    "select",
+     "zext",       "sext", "trunc", "ptrtoint", "inttoptr",  "ptradd",        "ptradd_s",
+     "stack_slot", "load", "store", "detour",   "call",      "call_indirect", "guard",
+     "src",        "br",   "br_if", "switch",   "ret",       "tail_call",     "tail_call_indirect",
+     "resume"}};
 inline constexpr reloco::array<type, 8> all_types{
     {type::i1, type::i8, type::i16, type::i32, type::i64, type::f32, type::f64, type::ptr}};
 inline constexpr reloco::array<group, 8> all_groups{{group::base, group::long_, group::atomic, group::atomic_long,
@@ -85,7 +65,7 @@ template <std::size_t N>
 
 /** @brief The operation is written with the type: `add.i32`. */
 [[nodiscard]] constexpr bool has_type_suffix(opcode op) noexcept {
-  return op <= opcode::trunc || op == opcode::load || op == opcode::store || op == opcode::detour ||
+  return op <= opcode::ptrtoint || op == opcode::load || op == opcode::store || op == opcode::detour ||
          op == opcode::switch_;
 }
 
@@ -324,7 +304,13 @@ private:
     case opcode::zext:
     case opcode::sext:
     case opcode::trunc:
+    case opcode::inttoptr:
       operand(words[0], true);
+      return;
+    case opcode::stack_slot:
+      print_number(out_, words[0]);
+      out_.write(", align ");
+      print_number(out_, words[1]);
       return;
     case opcode::ptradd:
     case opcode::ptradd_s:
@@ -1171,6 +1157,11 @@ private:
   }
 
   [[nodiscard]] bool conversion(reloco::string_view name, type t) noexcept {
+    if (name == "ptrtoint") {
+      const value pointer = operand(type::ptr);
+      static_cast<void>(build_.ptrtoint(t, pointer));
+      return true;
+    }
     if (name != "zext" && name != "sext" && name != "trunc") {
       return false;
     }
@@ -1270,6 +1261,22 @@ private:
       in_.comma();
       const value index = operand();
       static_cast<void>(name == "ptradd" ? build_.ptradd(pointer, index) : build_.ptradd_s(pointer, index));
+      return true;
+    }
+    if (name == "inttoptr") {
+      const value number = operand();
+      static_cast<void>(build_.inttoptr(number));
+      return true;
+    }
+    if (name == "stack_slot") {
+      const auto size = static_cast<std::uint32_t>(in_.number(32));
+      in_.comma();
+      if (!in_.skip_word("align")) {
+        in_.fail_here("expected align");
+        return true;
+      }
+      const auto alignment = static_cast<std::uint32_t>(in_.number(32));
+      static_cast<void>(build_.stack_slot(size, alignment));
       return true;
     }
     if (name == "call") {

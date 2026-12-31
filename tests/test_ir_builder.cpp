@@ -258,6 +258,41 @@ TEST_F(IrBuilder, IndirectCalls) {
           [&](builder &b) { b.tail_call_indirect(like, b.parameter(0), {b.parameter(0), b.parameter(2)}); });
 }
 
+TEST_F(IrBuilder, StackSlots) {
+  const auto slot = [](std::uint32_t size, std::uint32_t alignment) {
+    return [size, alignment](builder &b) {
+      static_cast<void>(b.stack_slot(size, alignment));
+      b.ret();
+    };
+  };
+  refuses("", slot(1, 1));
+  refuses("", slot(most_slot_size, 16));
+  refuses("the size of a stack slot is from 1 to 1048576", slot(0, 1));
+  refuses("the size of a stack slot is from 1 to 1048576", slot(most_slot_size + 1U, 1));
+  for (const std::uint32_t alignment : {0U, 3U, 24U, 32U}) {
+    refuses("the alignment of a stack slot is 1, 2, 4, 8 or 16", slot(8, alignment));
+  }
+  refuses("a stack slot belongs in the entry block", [](builder &b) {
+    const block next = b.add_block();
+    b.br(next);
+    b.switch_to(next);
+    static_cast<void>(b.stack_slot(8, 8));
+    b.ret();
+  });
+  refuses("the operation is for integers", [](builder &b) {
+    static_cast<void>(b.ptrtoint(type::ptr, b.parameter(0)));
+    b.ret();
+  });
+  refuses("the operation is for integers", [](builder &b) {
+    static_cast<void>(b.inttoptr(b.parameter(0)));
+    b.ret();
+  });
+  refuses("an operand has the wrong type", [](builder &b) {
+    static_cast<void>(b.ptrtoint(type::i32, b.parameter(2)));
+    b.ret();
+  });
+}
+
 TEST_F(IrBuilder, RefusesMistakes) {
   const symbol host = add("host", {}, {}, symbol_kind::host);
   const types word{type::i32};

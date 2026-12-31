@@ -86,6 +86,12 @@ func host @enter(%p: ptr) -> i32 {
 func @work(%p: ptr, %n: i32) -> i32 {
 ^start:
   src 0x10000040
+  %slot = stack_slot 24, align 8
+  %big = stack_slot 0x10000, align 16
+  %address = ptrtoint.i64 %slot
+  %back = inttoptr %address
+  %fixed = inttoptr i32 0x40000000
+  %low = ptrtoint.i8 %big
   %a = add.i32 %n, -1
   %b = clz.i32 %a
   %c = icmp.slt.i32 %a, %b
@@ -223,6 +229,9 @@ TEST_F(IrText, SaysWhereAMistakeIs) {
   EXPECT_EQ(refused("  %x = call_indirect @f(%p, %c, %n)\n  ret 1"), "5:24: expected ','");
   EXPECT_EQ(refused("  %x = call_indirect @g, %p()\n  ret 1"), "5:22: unknown function");
   EXPECT_EQ(refused("  tail_call_indirect @f, %p(%p, %c, %n)"), "accepted");
+  EXPECT_EQ(refused("  %x = stack_slot 8\n  ret 1"), "6:3: expected ','");
+  EXPECT_EQ(refused("  %x = stack_slot 8, 8\n  ret 1"), "5:22: expected align");
+  EXPECT_EQ(refused("  %x = stack_slot 8, align 3\n  ret 1"), "5:3: the alignment of a stack slot is 1, 2, 4, 8 or 16");
   EXPECT_EQ(refused("  ret 1").substr(0, 8), "accepted");
 }
 
@@ -274,7 +283,7 @@ TEST_F(IrText, RandomChanges) {
     words.push_back(word);
   }
   int accepted = 0;
-  for (int i = 0; i < 4000 && !HasFailure(); ++i) {
+  for (int i = 0; i < 6000 && !HasFailure(); ++i) {
     std::vector<std::string> changed = words;
     for (std::size_t n = 1U + random() % 2U; n > 0U; --n) {
       const std::size_t at = random() % changed.size();

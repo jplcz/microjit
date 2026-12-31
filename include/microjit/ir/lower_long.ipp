@@ -530,6 +530,22 @@ private:
       return store(in, all);
     case opcode::detour:
       return detour(in, all);
+    case opcode::ptrtoint: {
+      const value pointer = low(all[0]);
+      const bool is_long = in.of == type::i64;
+      const value number = b_.ptrtoint(is_long ? type::i32 : in.of, pointer);
+      const value above = is_long ? b_.get(0U) : value{};
+      return set(in, 0, {number, above});
+    }
+    case opcode::inttoptr: {
+      const value number = low(all[0]);
+      const value pointer = b_.inttoptr(number);
+      return set(in, 0, {pointer, value{}});
+    }
+    case opcode::stack_slot: {
+      const value slot = b_.stack_slot(all[0], all[1]);
+      return set(in, 0, {slot, value{}});
+    }
     case opcode::ptradd: {
       const value base = low(all[0]);
       const value index = low(all[1]);

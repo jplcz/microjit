@@ -21,6 +21,7 @@
 #include <microjit/codegen/allocation.hpp>
 #include <microjit/codegen/machine_code.hpp>
 #include <microjit/codegen/selection.hpp>
+#include <microjit/codegen/stack_areas.hpp>
 #include <microjit/codegen/switching.hpp>
 #include <microjit/detail/compat.hpp>
 #include <microjit/ir/eval.hpp>

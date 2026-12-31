@@ -65,6 +65,15 @@ TEST_F(CodegenX86, Dispatch) { microjit_test::check_dispatch<x86_64>(); }
 TEST_F(CodegenX86, IndirectCalls) { microjit_test::check_indirect_calls<x86_64>(); }
 TEST_F(CodegenX86, IndirectExternals) { microjit_test::check_indirect_externals<x86_64>(); }
 TEST_F(CodegenX86, ThreadedCode) { microjit_test::check_threaded_code<x86_64>(); }
+TEST_F(CodegenX86, ResultsInMemory) { microjit_test::check_results_in_memory<x86_64>(); }
+TEST_F(CodegenX86, StackSlots) {
+  x86_64::options options;
+  options.most_frame = 1U << 16U;
+  microjit_test::check_stack_slots<x86_64>(20000, 16, options);
+  EXPECT_STREQ(microjit_test::refusal<x86_64>(
+                   "profile kernel.1 func @f() -> ptr { ^e: %s = stack_slot 0x100000, align 1 ret %s }"),
+               "the function needs more stack than allowed");
+}
 TEST_F(CodegenX86, DispatchInMemory) { microjit_test::check_dispatch_in_memory<x86_64>(); }
 TEST_F(CodegenX86, LongFunction) { microjit_test::check_long_function<x86_64>(); }
 TEST_F(CodegenX86, RandomPrograms) {

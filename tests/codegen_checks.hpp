@@ -107,6 +107,20 @@ template <class Target> void check_source_positions() {
 /// Has something above the 16 bits that generated code expects.
 [[gnu::noinline]] inline std::uint32_t garbage(std::uint32_t n) { return n ^ 0xABCD1234U; }
 
+/// Memory of generated code: fills it, and says later whether it is as it was.
+[[gnu::noinline]] inline void fill(unsigned char *to, std::uint32_t size, std::uint32_t with) {
+  RELOCO_UNSAFE("the program passes the size of the slot") { std::fill_n(to, size, static_cast<unsigned char>(with)); }
+}
+[[gnu::noinline]] inline std::uint32_t differing(const unsigned char *from, std::uint32_t size, std::uint32_t with) {
+  std::uint32_t found = 0;
+  RELOCO_UNSAFE("the program passes the size of the slot") {
+    for (std::uint32_t i = 0; i < size; ++i) {
+      found += from[i] != static_cast<unsigned char>(with) ? 1U : 0U;
+    }
+  }
+  return found;
+}
+
 /// A module, and its code in executable memory.
 template <class Target> class compiled {
 public:
@@ -125,6 +139,8 @@ public:
     set(externals, "look", address(look));
     set(externals, "misaligned", address(misaligned));
     set(externals, "garbage", address(garbage));
+    set(externals, "fill", address(fill));
+    set(externals, "differing", address(differing));
     placed_.emplace_back(microjit::codegen::placed_code<backend>::try_place(context_, code.value(), externals).value());
   }
 
@@ -756,6 +772,121 @@ template <class Target> void check_indirect_externals() {
     EXPECT_EQ(c.template function<type>("indirect")(table.data(), 0x123456789ABCDEF, b),
               c.template function<type>("direct")(table.data(), 0x123456789ABCDEF, b));
   }
+}
+
+struct slot_size {
+  std::uint32_t size = 0;
+  std::uint32_t alignment = 0;
+};
+
+/// Slots of many sizes, each filled with something else, before and after calls, a slow block, and with few and many
+/// values that are kept. The @p large one is before most others.
+template <class Target>
+void check_stack_slots(std::uint32_t large, std::uint32_t most_alignment,
+                       const typename Target::options &options = {}) {
+  const std::vector<slot_size> slots{{1, 1},  {3, 1}, {8, most_alignment}, {large, 4}, {2, 2}, {17, 8},
+                                     {24, 8}, {1, 1}, {4, most_alignment}, {5, 4}};
+  for (const unsigned kept : {0U, 1U, 5U, 16U}) {
+    std::string text = "profile kernel.1\nregion @s\nexternal @fill(ptr, i32, i32)\n"
+                       "external @differing(ptr, i32, i32) -> i32\n"
+                       "func @inner(%n: i32) -> i32 {\n^e:\n  %own = stack_slot 32, align 8\n"
+                       "  call @fill(%own, 32, %n)\n  %r = call @differing(%own, 32, %n)\n  ret %r\n}\n"
+                       "func host @f(%v: i32, %c: i1) -> i32 {\n^e:\n";
+    std::string fills;
+    std::string checks = "%sum0 = or.i32 %inner, %slow\n";
+    std::vector<std::string> found;
+    for (unsigned i = 0; i < kept; ++i) {
+      const std::string n = std::to_string(i);
+      fills += "%k" + n + " = mul.i32 %v, " + std::to_string(i + 3U) + "\n";
+      checks += "%l" + n + " = mul.i32 %v, " + std::to_string(i + 3U) + "\n";
+      checks += "%m" + n + " = xor.i32 %k" + n + ", %l" + n + "\n";
+    }
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+      const std::string n = std::to_string(i);
+      const std::string size = std::to_string(slots.at(i).size);
+      const std::string alignment = std::to_string(slots.at(i).alignment);
+      text += "%s" + n + " = stack_slot " + size + ", align " + alignment + "\n";
+      fills += "call @fill(%s" + n + ", " + size + ", " + std::to_string(i + 40U) + ")\n";
+      checks += "%d" + n + " = call @differing(%s" + n + ", " + size + ", " + std::to_string(i + 40U) + ")\n";
+      checks += "%a" + n + " = ptrtoint.i32 %s" + n + "\n%b" + n + " = and.i32 %a" + n + ", " +
+                std::to_string(slots.at(i).alignment - 1U) + "\n";
+    }
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+      const std::string n = std::to_string(i);
+      found.push_back("%d" + n);
+      found.push_back("%b" + n);
+    }
+    for (unsigned i = 0; i < kept; ++i) {
+      const std::string n = std::to_string(i);
+      found.push_back("%m" + n);
+    }
+    for (std::size_t i = 0; i < found.size(); ++i) {
+      checks += "%sum" + std::to_string(i + 1U) + " = or.i32 %sum" + std::to_string(i) + ", " + found.at(i) + "\n";
+    }
+    text += fills + "%inner = call @inner(%v)\n%slow = detour.i32 %c, 0, ^rare(%v, %s1)\n" + checks + "ret %sum" +
+            std::to_string(found.size()) +
+            "\nslow ^rare(%x: i32, %at: ptr) -> i32:\n%y = call @differing(%at, 3, 41)\n" + "resume %y\n}\n";
+    const compiled<Target> c(text, options);
+    for (const bool fast : {true, false}) {
+      EXPECT_EQ(c.template function<std::uint32_t(std::uint32_t, bool)>("f")(12345, fast), 0U) << kept;
+    }
+  }
+  // Without calls, and with nothing between the slot and what the function has to restore or return to.
+  for (std::uint32_t size = 1; size <= 40U; ++size) {
+    const std::string last = std::to_string(size - 1U);
+    const std::string text = "profile kernel.1\nregion @s\nfunc host @f(%v: i8) -> i32 { ^e: %s = stack_slot " +
+                             std::to_string(size) + ", align " + std::to_string(most_alignment) +
+                             " store.i8 @s, %v, %s store.i8 @s, %v, %s + " + last + " %a = load.i8 @s, %s + " + last +
+                             " %b = ptrtoint.i32 %s %c = and.i32 %b, " + std::to_string(most_alignment - 1U) +
+                             " %d = zext.i32 %a %r = add.i32 %c, %d ret %r }";
+    const compiled<Target> c(text, options);
+    EXPECT_EQ(c.template function<std::uint32_t(std::uint8_t)>("f")(0xEE), 0xEEU) << size;
+  }
+}
+
+/// A result that does not fit into registers, addresses as numbers, and a pointer into the frame of a caller.
+template <class Target> void check_results_in_memory() {
+  const compiled<Target> c(R"(profile kernel.1
+region @s
+func @three(%to: ptr, %v: i64) {
+^e:
+  store.i64 @s, %v, %to
+  %w = mul.i64 %v, 3
+  store.i64 @s, %w, %to + 8
+  %x = trunc.i8 %w
+  store.i8 @s, %x, %to + 16
+  ret
+}
+func host @f(%v: i64) -> i64 {
+^e:
+  %r = stack_slot 17, align 8
+  call @three(%r, %v)
+  %a = load.i64 @s, %r
+  %number = ptrtoint.i64 %r
+  %next = add.i64 %number, 8
+  %there = inttoptr %next
+  %b = load.i64 @s, %there
+  %c = load.i8 @s, %r + 16
+  %d = zext.i64 %c
+  %e = xor.i64 %a, %b
+  %g = add.i64 %e, %d
+  ret %g
+}
+func host @low(%p: ptr) -> i64 { ^e: %x = ptrtoint.i8 %p %y = zext.i64 %x ret %y }
+func host @odd(%p: ptr) -> i64 { ^e: %x = ptrtoint.i1 %p %y = zext.i64 %x ret %y }
+func host @half(%p: ptr) -> i32 { ^e: %x = ptrtoint.i32 %p ret %x }
+func host @from_byte(%n: i8) -> ptr { ^e: %x = inttoptr %n ret %x }
+func host @from_half(%n: i32) -> ptr { ^e: %y = add.i32 %n, 1 %x = inttoptr %y ret %x }
+)");
+  const std::uint64_t v = 0xFEDCBA9876543210U;
+  EXPECT_EQ(c.template function<std::uint64_t(std::uint64_t)>("f")(v), (v ^ v * 3U) + (v * 3U & 0xFFU));
+  const auto p = static_cast<std::uintptr_t>(0x87654321FEDCBA99U);
+  EXPECT_EQ(c.template function<std::uint64_t(std::uintptr_t)>("low")(p), 0x99U);
+  EXPECT_EQ(c.template function<std::uint64_t(std::uintptr_t)>("odd")(p), 1U);
+  EXPECT_EQ(c.template function<std::uint64_t(std::uintptr_t)>("odd")(p - 1U), 0U);
+  EXPECT_EQ(c.template function<std::uint32_t(std::uintptr_t)>("half")(p), 0xFEDCBA99U);
+  EXPECT_EQ(c.template function<std::uintptr_t(std::uint8_t)>("from_byte")(0xF1), 0xF1U);
+  EXPECT_EQ(c.template function<std::uintptr_t(std::uint32_t)>("from_half")(0xFFFFFFF0U), 0xFFFFFFF1U);
 }
 
 /// An interpreter without a loop: each operation goes to the next by its address, and the stack does not grow.

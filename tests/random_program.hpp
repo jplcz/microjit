@@ -32,7 +32,7 @@ public:
   explicit random_program(std::uint32_t seed) : random_(seed) {}
 
   std::string make() {
-    text_ = "profile kernel.1\nregion @m\nregion @ctx private\nregion @rom readonly\n"
+    text_ = "profile kernel.1\nregion @m\nregion @ctx private\nregion @rom readonly\nregion @s\n"
             "external @mix(i32, i64) -> i64 pure\n"
             "external @many(i64, i32, i16, i8, i1, i64, i64, i32, i64) -> (i64, i32) pure\n"
             "external @touch(ptr, i32) -> i1 reads(@m) writes(@m)\n"
@@ -210,7 +210,56 @@ private:
     line("store." + type + " @ctx, $" + type + ", %p + " + place + (type == "i64" ? "" : suffix));
   }
 
+  /// Memory in the frame, and addresses as numbers, of which only what does not depend on the place may be seen.
+  void local_access(const std::string &type) {
+    const std::vector<std::string> offsets{"0", "4", "8", "13", "30", "32"};
+    const std::string offset = any(offsets);
+    switch (below(6)) {
+    case 0:
+      return line("store." + type + " @s, $" + type + ", %local + " + offset);
+    case 1:
+      return define(type, "load." + type + " @s, %local + " + offset);
+    case 2: {
+      const std::string index = fresh();
+      const std::string at = fresh();
+      line(index + " = and.i32 $i32, 31");
+      line(at + " = ptradd %local, " + index);
+      return one_in(2) ? line("store." + type + " @s, $" + type + ", " + at)
+                       : define(type, "load." + type + " @s, " + at);
+    }
+    case 3: {
+      const std::string index = fresh();
+      const std::string at = fresh();
+      const std::string start = fresh();
+      const std::string end = fresh();
+      const std::string number = one_in(2) ? long_type() : type;
+      const std::string base = one_in(2) ? std::string("%local") : std::string("%p");
+      line(index + " = and.i32 $i32, 127");
+      line(at + " = ptradd " + base + ", " + index);
+      line(start + " = ptrtoint." + number + " " + base);
+      line(end + " = ptrtoint." + number + " " + at);
+      if (number == "i64") { // the upper half may differ where an address has 32 bits
+        const std::string whole = fresh();
+        line(whole + " = sub.i64 " + end + ", " + start);
+        return define(number, "and.i64 " + whole + ", 0xFFFFFFFF");
+      }
+      return define(number, "sub." + number + " " + end + ", " + start);
+    }
+    case 4: {
+      const std::string number = fresh();
+      line(number + " = ptrtoint." + type + " %local");
+      return define(type, "and." + type + " " + number + ", 7");
+    }
+    default:
+      return one_in(2) ? line("store.i8 @s, $i8, %odd + 2") : define("i8", "load.i8 @s, %odd + 2");
+    }
+  }
+
   void operation(unsigned function, bool may_enter_slow) {
+    if (may_enter_slow && one_in(9)) {
+      const std::string type = integer_type();
+      return local_access(type == "i1" ? "i16" : type);
+    }
     if (one_in(6) && repeat()) {
       return;
     }
@@ -517,6 +566,13 @@ private:
                    {"%g", "i8", ""},  {"%h", "i1", ""},  {"%i", "i64", ""}};
     values_ = own;
     text_ += "^entry:\n";
+    line("%odd = stack_slot 3, align 1");
+    line("%local = stack_slot 40, align 8");
+    const std::vector<std::string> offsets{"0", "8", "16", "24", "32"};
+    for (const std::string &offset : offsets) {
+      line("store.i64 @s, $i64, %local + " + offset);
+    }
+    line("store.i8 @s, $i8, %odd + 2");
     const std::uint32_t count = 5U + below(40);
     statements(index, 0, count);
     // Everything that is still alive counts, so that some of it has to be in memory.

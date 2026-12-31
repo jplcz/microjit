@@ -367,6 +367,18 @@ TEST_F(CodegenThumb, Dispatch) { microjit_test::check_dispatch<thumb>(); }
 TEST_F(CodegenThumb, IndirectCalls) { microjit_test::check_indirect_calls<thumb>(); }
 TEST_F(CodegenThumb, IndirectExternals) { microjit_test::check_indirect_externals<thumb>(); }
 TEST_F(CodegenThumb, ThreadedCode) { microjit_test::check_threaded_code<thumb>(); }
+TEST_F(CodegenThumb, ResultsInMemory) { microjit_test::check_results_in_memory<thumb>(); }
+TEST_F(CodegenThumb, StackSlots) {
+  thumb::options options;
+  options.most_frame = 4096;
+  microjit_test::check_stack_slots<thumb>(1000, 8, options);
+  EXPECT_STREQ(microjit_test::refusal<thumb>(
+                   "profile kernel.1 func @f() -> ptr { ^e: %s = stack_slot 0x100000, align 1 ret %s }"),
+               "the function needs more stack than allowed");
+  EXPECT_STREQ(
+      microjit_test::refusal<thumb>("profile kernel.1 func @f() -> ptr { ^e: %s = stack_slot 4, align 16 ret %s }"),
+      "a stack slot needs a greater alignment than the stack has");
+}
 TEST_F(CodegenThumb, DispatchInMemory) { microjit_test::check_dispatch_in_memory<thumb>(); }
 
 // So many calls that the addresses of the externals cannot all be after the function.

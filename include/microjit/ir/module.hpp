@@ -62,8 +62,11 @@ enum class opcode : std::uint8_t {
   zext,       ///< `of` is the type of the result, here and in the next two.
   sext,
   trunc,
+  ptrtoint,           ///< `of` is the type of the result: the address, cut or zero-extended to it.
+  inttoptr,           ///< `of` is the type of the operand, which is cut or zero-extended to an address.
   ptradd,             ///< pointer, index; the index is zero-extended.
   ptradd_s,           ///< The same, sign-extended.
+  stack_slot,         ///< size, alignment; gives the address. Only in the entry block.
   load,               ///< region, offset, pointer; with `has_slow` also condition, target.
   store,              ///< region, offset, value, pointer; with `has_slow` also condition, target.
   detour,             ///< condition, value, target.
@@ -92,6 +95,10 @@ enum class opcode : std::uint8_t {
 [[nodiscard]] constexpr bool is_indirect(opcode op) noexcept {
   return op == opcode::call_indirect || op == opcode::tail_call_indirect;
 }
+
+/** @brief Limits of a `stack_slot`. */
+inline constexpr std::uint32_t most_slot_size = std::uint32_t{1} << 20U;
+inline constexpr std::uint32_t most_slot_alignment = 16;
 
 /** @brief Attributes of an instruction, `instruction::flags`. */
 enum class attribute : std::uint8_t {
@@ -409,6 +416,7 @@ void visit_operand_places(reloco::span<const std::uint32_t> words, const instruc
     }
     return;
   case opcode::source:
+  case opcode::stack_slot:
     return;
   case opcode::call:
   case opcode::call_indirect:

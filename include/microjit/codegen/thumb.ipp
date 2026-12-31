@@ -210,6 +210,10 @@ private:
     }
     outgoing += outgoing % 2U;
     std::size_t size = arrange_stack(outgoing, (returns_struct(f_.self()) ? 1U : 0U) + (keeps_address ? 1U : 0U));
+    if (area_alignment() > 8U) {
+      refuse("a stack slot needs a greater alignment than the stack has");
+      return;
+    }
     kept_ = reg_list{static_cast<std::uint16_t>(homes_.used() & homes.kept)};
     pushed_ = count_ones(kept_.bits) + std::size_t{1}; // lr too, which is a register to work with
     size += (size + pushed_) % 2U;                     // always a multiple of 8 bytes
@@ -900,7 +904,7 @@ private:
     if (in.op == opcode::sext) {
       extend_sign(from, x, a);
       extend(in.of, x, x);
-    } else if (in.op == opcode::trunc) {
+    } else if (in.op == opcode::trunc || in.op == opcode::ptrtoint) {
       extend(in.of, x, a);
     } else {
       copy(x, in_register(a));
@@ -918,6 +922,15 @@ private:
     }
     s.r = in_some_register(home(v), other);
     return s;
+  }
+
+  /** @brief The address of memory in the frame. */
+  void stack_slot(const ir::instruction &in) noexcept {
+    const place to = result(in);
+    const reg x = last_register(to);
+    const std::uint32_t offset = take_area();
+    e_.alu(alu_op::add, flags::any, x, reg::sp, offset);
+    copy(to, in_register(x));
   }
 
   void pointer(const ir::instruction &in) noexcept {
@@ -1215,7 +1228,11 @@ private:
     case opcode::zext:
     case opcode::sext:
     case opcode::trunc:
+    case opcode::ptrtoint:
+    case opcode::inttoptr:
       return convert(in);
+    case opcode::stack_slot:
+      return stack_slot(in);
     case opcode::ptradd:
     case opcode::ptradd_s:
       return pointer(in);

@@ -856,7 +856,9 @@ private:
     const std::uint32_t second = other < in.operand_count ? RELOCO_TRY(try_find_target(in, other, p)) : none;
     words_.clear();
     const bool access = in.op == opcode::load || in.op == opcode::store;
-    const std::size_t raw = access ? 2U : is_call(in.op) || is_tail_call(in.op) || in.op == opcode::source ? 1U : 0U;
+    const std::size_t raw = access || in.op == opcode::stack_slot                              ? 2U
+                            : is_call(in.op) || is_tail_call(in.op) || in.op == opcode::source ? 1U
+                                                                                               : 0U;
     for (std::size_t k = 0; k < targets; ++k) {
       const std::uint32_t w = k < raw ? word(in, k) : new_values_[word(in, k)];
       RELOCO_RETURN_IF_ERROR(words_.try_push_back(w));

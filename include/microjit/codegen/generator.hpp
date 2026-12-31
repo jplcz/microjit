@@ -22,6 +22,7 @@
 #include <microjit/codegen/allocation.hpp>
 #include <microjit/codegen/machine_code.hpp>
 #include <microjit/codegen/selection.hpp>
+#include <microjit/codegen/stack_areas.hpp>
 #include <microjit/codegen/switching.hpp>
 #include <microjit/ir/module.hpp>
 #include <microjit/ir/verifier.hpp>
@@ -126,7 +127,7 @@ protected:
                  const ir::function &f RELOCO_LIFETIMEBOUND, machine_code &out RELOCO_LIFETIMEBOUND,
                  reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept
       : e_(e), m_(m), f_(f), out_(out), chosen_(alloc), homes_(alloc), blocks_(alloc), moves_(alloc), stubs_(alloc),
-        sites_(alloc), first_site_(alloc) {}
+        sites_(alloc), first_site_(alloc), areas_(alloc) {}
   generator_base(const generator_base &) = delete;
   generator_base &operator=(const generator_base &) = delete;
   ~generator_base() = default;
@@ -147,7 +148,7 @@ protected:
   }
 
   // --- The stack: from sp up, what calls need, passed values, saved registers and the number of a site, some words
-  // that the target needs, and slots ---
+  // that the target needs, slots, and the `stack_slot`s ---
 
   [[nodiscard]] static constexpr place in_register(reg r) noexcept { return place{place::kind::reg, r, 0, 0}; }
   [[nodiscard]] static constexpr place on_stack(std::int32_t offset) noexcept {
@@ -168,6 +169,24 @@ protected:
   [[nodiscard]] std::int32_t site_number() const noexcept { return bytes(saved_at_ + count_ones(homes_.used())); }
   [[nodiscard]] place own_word(std::size_t i) const noexcept { return on_stack(bytes(own_at_ + i)); }
   [[nodiscard]] place slot(std::size_t i) const noexcept { return on_stack(bytes(slots_at_ + i)); }
+
+  /** @brief The greatest alignment that a stack slot needs, or 0 if there is none. */
+  [[nodiscard]] std::size_t area_alignment() const noexcept { return areas_.alignment(); }
+  /** @brief How far from sp the next stack slot is. */
+  [[nodiscard]] std::uint32_t take_area() noexcept { return areas_.take(); }
+  /** @brief Adds the stack slots to a frame of @p words, and returns the words in all. */
+  [[nodiscard]] std::size_t with_areas(std::size_t words) noexcept {
+    const auto all = areas_.try_arrange(f_, words, word_bytes_);
+    if (all) {
+      return all.value();
+    }
+    if (all.error() == reloco::error::out_of_range) {
+      refuse("the function needs more stack than allowed");
+    } else {
+      fail(all.error(), "out of memory");
+    }
+    return words;
+  }
 
   /**
    * @brief Decides where these are, and returns the number of all words.
@@ -192,7 +211,7 @@ protected:
     saved_at_ = passed_at_ + passing;
     own_at_ = saved_at_ + (has_slow ? count_ones(homes_.used()) + std::size_t{1} : 0U);
     slots_at_ = own_at_ + own;
-    return slots_at_ + homes_.slots();
+    return with_areas(slots_at_ + homes_.slots());
   }
 
   // --- Values ---
@@ -507,7 +526,8 @@ private:
   reloco::vector<stub> stubs_;
   reloco::vector<site> sites_;
   reloco::vector<std::uint32_t> first_site_; ///< By block.
-  std::size_t passed_at_ = 0;                ///< In words, as the next three.
+  stack_areas areas_;
+  std::size_t passed_at_ = 0; ///< In words, as the next three.
   std::size_t saved_at_ = 0;
   std::size_t own_at_ = 0;
   std::size_t slots_at_ = 0;

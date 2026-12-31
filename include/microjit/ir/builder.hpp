@@ -122,6 +122,18 @@ public:
     return one(opcode::ptradd_s, type_of(index), 0, {pointer, index}, type::ptr);
   }
 
+  /** @brief The address as a number: cut to @p to, or zero-extended. */
+  [[nodiscard]] value ptrtoint(type to, value pointer) noexcept { return one(opcode::ptrtoint, to, 0, {pointer}, to); }
+  /** @brief A number of any integer type as an address: cut to its size, or zero-extended. */
+  [[nodiscard]] value inttoptr(value a) noexcept { return one(opcode::inttoptr, type_of(a), 0, {a}, type::ptr); }
+  /**
+   * @brief The address of @p size bytes in the frame of the function, which are there until it returns or makes a tail
+   * call. Belongs in the entry block. What they contain at first is not defined.
+   *
+   * @p alignment is a power of 2, up to 16; on Cortex-M up to 8.
+   */
+  [[nodiscard]] MICROJIT_API value stack_slot(std::uint32_t size, std::uint32_t alignment) noexcept;
+
   [[nodiscard]] MICROJIT_API value load(type t, const address &from) noexcept;
   /** @brief A load if @p condition holds; otherwise @p slow is entered and gives the value. */
   [[nodiscard]] MICROJIT_API value load(type t, const address &from, value condition, block slow,

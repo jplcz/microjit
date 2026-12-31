@@ -90,6 +90,15 @@ TEST_F(CodegenRiscv, Dispatch) { microjit_test::check_dispatch<riscv64>(); }
 TEST_F(CodegenRiscv, IndirectCalls) { microjit_test::check_indirect_calls<riscv64>(); }
 TEST_F(CodegenRiscv, IndirectExternals) { microjit_test::check_indirect_externals<riscv64>(); }
 TEST_F(CodegenRiscv, ThreadedCode) { microjit_test::check_threaded_code<riscv64>(); }
+TEST_F(CodegenRiscv, ResultsInMemory) { microjit_test::check_results_in_memory<riscv64>(); }
+TEST_F(CodegenRiscv, StackSlots) {
+  riscv64::options options;
+  options.most_frame = 1U << 16U;
+  microjit_test::check_stack_slots<riscv64>(20000, 16, options);
+  EXPECT_STREQ(microjit_test::refusal<riscv64>(
+                   "profile kernel.1 func @f() -> ptr { ^e: %s = stack_slot 0x100000, align 1 ret %s }"),
+               "the function needs more stack than allowed");
+}
 TEST_F(CodegenRiscv, DispatchInMemory) { microjit_test::check_dispatch_in_memory<riscv64>(); }
 TEST_F(CodegenRiscv, LongFunction) { microjit_test::check_long_function<riscv64>(); }
 TEST_F(CodegenRiscv, RandomPrograms) {

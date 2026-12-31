@@ -354,6 +354,31 @@ void expect_loop(const std::string &blocks, const std::string &better) {
   expect(start + blocks + "\n}", start + better + "\n}");
 }
 
+TEST_F(IrOptimizer, StackSlotsAndAddresses) {
+  // Two that look the same are two; one that nothing uses goes.
+  const std::string two = "%x = stack_slot 8, align 8 %y = stack_slot 8, align 8 %z = icmp.eq.ptr %x, %y "
+                          "%w = select.i32 %z, %a, %b ret %w";
+  expect_body(two, two);
+  expect_body("%x = stack_slot 8, align 8 ret %a", "ret %a");
+  // What is in memory there is known like anywhere else.
+  expect_body("%x = stack_slot 8, align 8 store.i32 @m, %a, %x %y = load.i32 @m, %x ret %y",
+              "%x = stack_slot 8, align 8 store.i32 @m, %a, %x ret %a");
+  // There and back, unless an address may have fewer or more bits.
+  expect_body("%x = ptrtoint.i64 %p %y = inttoptr %x %z = load.i32 @m, %y ret %z", "%z = load.i32 @m, %p ret %z");
+  expect_body("%x = inttoptr %a %y = ptrtoint.i32 %x ret %y", "ret %a");
+  const std::string cut = "%x = ptrtoint.i32 %p %y = inttoptr %x %z = load.i32 @m, %y ret %z";
+  expect_body(cut, cut);
+  // A function that is written anew, as for the cell in this loop, leaves the numbers of a slot alone.
+  expect_loop("%s = stack_slot 16, align 8 store.i32 @m, %n, %s call @reads(%s) br ^l(%n) "
+              "^l(%i: i32): %x = load.i32 @own, %p %y = add.i32 %x, %i store.i32 @own, %y, %p %j = sub.i32 %i, 1 "
+              "%d = icmp.ne.i32 %j, 0 br_if %d, ^l(%j), ^d ^d: ret %y",
+              "%s = stack_slot 16, align 8 store.i32 @m, %n, %s call @reads(%s) %v = load.i32 @own, %p br ^l(%n, %v) "
+              "^l(%i: i32, %x: i32): %y = add.i32 %i, %x %j = add.i32 %i, -1 "
+              "%d = icmp.ne.i32 %j, 0 br_if %d, ^l(%j, %y), ^d ^d: store.i32 @own, %y, %p ret %y");
+  const std::string wide = "func @f(%a: i64) -> i64 { ^e: %x = inttoptr %a %y = ptrtoint.i64 %x ret %y }";
+  expect(wide, wide);
+}
+
 TEST_F(IrOptimizer, MovesOutOfLoops) {
   // An operation, a load that is always done, and a guard. What the guard passes on is that of the first time around.
   expect_loop(R"(

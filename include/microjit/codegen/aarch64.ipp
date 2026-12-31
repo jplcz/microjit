@@ -135,7 +135,7 @@ private:
     for (const ir::instruction &in : f_.instructions()) {
       if (ir::is_call(in.op)) { // the arguments of a tail call go where those of this function are
         calls = true;
-        const std::uint32_t needed = words_on_stack(in.operand_count - 1U);
+        const std::uint32_t needed = words_on_stack(ir::argument_count(in));
         outgoing = outgoing < needed ? needed : outgoing;
       }
     }
@@ -826,7 +826,7 @@ private:
       e_.extract(true, width_of(in.of), x, a, 0, bits_of(from));
       tidy(in.of, x);
     } else {
-      cut(in.op == opcode::trunc ? in.of : from, x, a);
+      cut(in.op == opcode::trunc || in.op == opcode::ptrtoint ? in.of : from, x, a);
     }
     copy(to, in_register(x));
   }
@@ -841,6 +841,20 @@ private:
     }
     s.r = in_some_register(home(v), other);
     return s;
+  }
+
+  /** @brief The address of memory in the frame. */
+  void stack_slot(const ir::instruction &in) noexcept {
+    const place to = result(in);
+    const reg x = last_register(to);
+    const std::uint32_t at = take_area();
+    if (can_add(width::w64, at)) {
+      e_.sum(sum_op::add, width::w64, x, reg::sp, at);
+    } else {
+      e_.move_immediate(work, at);
+      e_.sum(sum_op::add, width::w64, x, reg::sp, work, part::u64, 0);
+    }
+    copy(to, in_register(x));
   }
 
   void pointer(const ir::instruction &in) noexcept {
@@ -1107,7 +1121,11 @@ private:
     case opcode::zext:
     case opcode::sext:
     case opcode::trunc:
+    case opcode::ptrtoint:
+    case opcode::inttoptr:
       return convert(in);
+    case opcode::stack_slot:
+      return stack_slot(in);
     case opcode::ptradd:
     case opcode::ptradd_s:
       return pointer(in);

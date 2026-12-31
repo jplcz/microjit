@@ -230,6 +230,14 @@ MICROJIT_API value builder::detour(value condition, value fast, block slow, valu
   return end(in);
 }
 
+MICROJIT_API value builder::stack_slot(std::uint32_t size, std::uint32_t alignment) noexcept {
+  const instruction in = start(opcode::stack_slot, type::ptr);
+  word(size);
+  word(alignment);
+  gives(type::ptr);
+  return end(in);
+}
+
 MICROJIT_API value builder::call(symbol callee, value_list arguments) noexcept {
   return call_with(opcode::call, callee, value{}, arguments);
 }

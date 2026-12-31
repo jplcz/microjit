@@ -30,4 +30,5 @@
 - `switch`, in the builder, the text format and on every target: `codegen/switching.hpp` makes tables of jumps where the
   numbers are close together, and otherwise compares by halves.
 - `call_indirect` and `tail_call_indirect`: calls of an address, in the way that a function of the module is called.
+- `stack_slot`, for memory in the frame of a function, and `ptrtoint` and `inttoptr`.
 - `codegen/placement.hpp`: puts generated code into executable memory, through an OS backend.
