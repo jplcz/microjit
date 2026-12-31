@@ -8,10 +8,10 @@ SPDX-License-Identifier: BSD-2-Clause
 
 **Status: being implemented.** In `microjit/ir/` there are types, profiles, the integer operations on numbers
 (`eval.hpp`), the module with its builder and verifier (`module.hpp`, `builder.hpp`, `verifier.hpp`), the text format
-(`text.hpp`), and the reference interpreter (`interpreter.hpp`). Still missing in these are floating point, atomics,
-`switch`, `call_indirect`, `ptrtoint` and
-`inttoptr`, `stack_slot`, link slots and builder variables. The rest is a proposal. [Section 14](#14-decisions) lists
-what is decided and what is still open.
+(`text.hpp`), the reference interpreter (`interpreter.hpp`) and an optimizer (`optimizer.hpp`). `microjit/codegen/` has
+the code generator for x86-64. Still missing in these are floating point, atomics, `switch`, `call_indirect`, `ptrtoint`
+and `inttoptr`, `stack_slot`, link slots and builder variables. The rest is a proposal. [Section 14](#14-decisions)
+lists what is decided and what is still open.
 
 This document defines the *input* of microjit: the intermediate representation (IR) that a program hands over to get
 machine code back. It covers what the IR can say, what each operation means, how a frontend builds it, and how it is
@@ -387,7 +387,9 @@ external @float_op(ptr, i32, i32, i32) -> i32  reads(@ctx) writes(@ctx)
 - **Externals** are host functions with the platform's C calling convention. They must not throw. The host supplies
   their addresses by name or index when the code is placed; the IR never contains one.
 - **Effects** say what an external may touch: `reads(...)`, `writes(...)`, or `pure`. Without them it may read and write
-  every region. They decide which guest registers have to be in memory around the call.
+  every region. They decide which guest registers have to be in memory around the call. `pure` promises more: only the
+  arguments decide the results, and nothing else happens. Such a call may be left out or shared; any other is always
+  made, even if it writes no region.
 - **Conventions**: `host` for functions that C++ calls (results as the C ABI returns them in registers, at most two
   integers), and `internal` (default) for calls between generated functions, with up to eight results in registers.
   `tail_call` needs both ends to be `internal`. A `host` function that calls an `internal` one is the way in.
@@ -736,9 +738,19 @@ one is a header of its own and a program contains only those it includes. Only p
 OS backend contract (`microjit/os/backend.hpp`): executable memory, making it writable for a moment, and synchronizing
 instruction caches.
 
-The proposed order: the IR with its builder, verifier, printer, parser and reference interpreter; the x86-64 generator
-and a Linux backend; then Thumb-2 for
-Cortex-M, with a backend for memory without an MMU; then AArch64, RISC-V and the other 32-bit targets.
+**The optimizer** knows no target. It folds constants, computes nothing twice, forwards what was loaded or stored to
+later loads, and drops stores that are overwritten unseen, decided branches, dead code, and block parameters that are
+always the same. A frontend may therefore load and store guest registers around every guest instruction, and within a
+stretch of code without calls and guards most of that disappears. It keeps to the guarantees above: volatile accesses,
+accesses with a slow block and calls that are not `pure` are made as often as written and in that order, and a guard,
+slow block or call finds in memory what it may read. A load that is not volatile may be left out, so its fault cannot
+be counted on. It does not yet move anything out of loops, so the address checks of the first example stay in the loop,
+and a register that a loop changes is loaded and stored each time around unless the frontend passes it as a block
+parameter.
+
+Done so far: the IR with its builder, verifier, printer, parser and reference interpreter; the x86-64 generator and a
+Linux backend; the optimizer. The proposed order of the rest: Thumb-2 for Cortex-M, with a backend for memory without an
+MMU; then AArch64, RISC-V and the other 32-bit targets.
 
 ## 14. Decisions
 

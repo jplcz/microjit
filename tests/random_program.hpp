@@ -7,9 +7,11 @@
 /** @file random_program.hpp
  * @brief Random programs in the text format, to compare code generators with the interpreter.
  *
- * Each has a host function `@f(ptr, i64, i64, i32, i16, i8, i1, i64) -> (i64, i64)`, whose pointer is to 256 bytes, and
- * which always returns. It calls internal functions, and the externals `@mix(i32, i64) -> i64`,
- * `@many(i64, i32, i16, i8, i1, i64, i64, i32, i64) -> (i64, i32)` and `@touch(ptr, i32) -> i1`.
+ * Each has a host function `@f(ptr, i64, i64, i32, i16, i8, i1, i64) -> (i64, i64)`, whose pointer is to
+ * `memory_size` bytes, and which always returns. The first 256 bytes are the region `@m`, 64 are `@ctx`, and the last
+ * 32 are `@rom`. It calls internal functions, and the externals `@mix(i32, i64) -> i64`,
+ * `@many(i64, i32, i16, i8, i1, i64, i64, i32, i64) -> (i64, i32)`, `@touch(ptr, i32) -> i1` and `@look(ptr) -> i64`.
+ * `program_runner.hpp` has these.
  */
 
 #include <cstddef>
@@ -21,15 +23,18 @@
 
 namespace microjit_test {
 
+inline constexpr std::size_t memory_size = 352;
+
 class random_program {
 public:
   explicit random_program(std::uint32_t seed) : random_(seed) {}
 
   std::string make() {
-    text_ = "profile kernel.1\nregion @m\n"
+    text_ = "profile kernel.1\nregion @m\nregion @ctx\nregion @rom readonly\n"
             "external @mix(i32, i64) -> i64 pure\n"
             "external @many(i64, i32, i16, i8, i1, i64, i64, i32, i64) -> (i64, i32) pure\n"
-            "external @touch(ptr, i32) -> i1\n";
+            "external @touch(ptr, i32) -> i1 reads(@m) writes(@m)\n"
+            "external @look(ptr) -> i64 reads(@ctx) writes(@m)\n";
     const std::string rest = ", %b: i64, %c: i64, %d: i32, %e: i16, %g: i8, %h: i1, %i: i64";
     // Later functions are called by earlier ones, so nothing recurses.
     functions_ = 1U + below(3);
@@ -46,6 +51,7 @@ private:
   struct named {
     std::string name;
     std::string type;
+    std::string made_by; ///< What gave it, if that was one value.
   };
   using pool = std::vector<named>;
 
@@ -56,9 +62,10 @@ private:
   }
   std::string fresh() { return "%v" + std::to_string(next_++); }
   std::string label(const std::string &stem) { return "^" + stem + std::to_string(next_++); }
-  /// Writes a line, in which `$i32` stands for some value of that type.
-  void line(const std::string &pattern) {
-    std::string filled = "  ";
+  void line(const std::string &pattern) { text_ += "  " + filled(pattern) + "\n"; }
+  /// `$i32` stands for some value of that type.
+  std::string filled(const std::string &pattern) {
+    std::string filled;
     for (std::size_t at = 0; at < pattern.size();) {
       if (pattern.at(at) != '$') {
         filled.push_back(pattern.at(at++));
@@ -71,7 +78,7 @@ private:
       filled += use(pattern.substr(at + 1U, end - at - 1U));
       at = end;
     }
-    text_ += filled + "\n";
+    return filled;
   }
 
   std::string constant(const std::string &type) {
@@ -101,15 +108,16 @@ private:
   }
   void define(const std::string &type, const std::string &what) {
     const std::string name = fresh();
-    line(name + " = " + what);
-    values_.push_back({name, type});
+    const std::string all = filled(what);
+    text_ += "  " + name + " = " + all + "\n";
+    values_.push_back({name, type, all});
   }
   void define(const std::string &first, const std::string &second, const std::string &what) {
     const std::string a = fresh();
     const std::string b = fresh();
     line(a + ", " + b + " = " + what);
-    values_.push_back({a, first});
-    values_.push_back({b, second});
+    values_.push_back({a, first, ""});
+    values_.push_back({b, second, ""});
   }
 
   std::string integer_type() {
@@ -154,7 +162,46 @@ private:
     return value.at(0) == '%' ? value : type + " " + value;
   }
 
+  /// Something that was done before, exactly. The result may be another one if it uses memory.
+  bool repeat() {
+    pool made;
+    for (const named &each : values_) {
+      if (!each.made_by.empty()) {
+        made.push_back(each);
+      }
+    }
+    if (made.empty()) {
+      return false;
+    }
+    const named again = any(made);
+    define(again.type, again.made_by);
+    return true;
+  }
+
+  /// Accesses with a fixed distance from the pointer, as to the registers of a guest. Some overlap.
+  void fixed_access(const std::string &type) {
+    const std::vector<std::string> places{"256", "260", "264", "268", "272", "276", "258", "261"};
+    const std::vector<std::string> orders{"", "", "", ", aligned", ", le", ", be", ", volatile"};
+    const std::string order = any(orders);
+    const std::string place = any(places);
+    const std::string suffix = order == ", aligned" && (place == "258" || place == "261") ? "" : order;
+    if (one_in(8)) {
+      return define(type, "load." + type + " @rom, %p + 3" + (one_in(2) ? "20" : "28"));
+    }
+    if (one_in(2)) {
+      return define(type, "load." + type + " @ctx, %p + " + place + (type == "i64" ? "" : suffix));
+    }
+    line("store." + type + " @ctx, $" + type + ", %p + " + place + (type == "i64" ? "" : suffix));
+  }
+
   void operation(unsigned function, bool may_enter_slow) {
+    if (one_in(6) && repeat()) {
+      return;
+    }
+    if (one_in(5)) {
+      const std::string type = integer_type();
+      return fixed_access(type == "i1" ? "i32" : type);
+    }
     const std::vector<std::string> binary{"add",  "sub",  "mul",  "umulh", "smulh", "udiv", "sdiv",
                                           "urem", "srem", "and",  "or",    "xor",   "shl",  "lshr",
                                           "ashr", "rotl", "rotr", "umin",  "umax",  "smin", "smax"};
@@ -248,11 +295,13 @@ private:
   }
 
   void external() {
-    switch (below(3)) {
+    switch (below(4)) {
     case 0:
       return define("i64", "call @mix($i32, $i64)");
     case 1:
       return define("i64", "i32", "call @many($i64, $i32, $i16, $i8, $i1, $i64, $i64, $i32, $i64)");
+    case 2:
+      return define("i64", "call @look(%p)");
     default:
       return define("i1", "call @touch(%p, $i32)");
     }
@@ -344,14 +393,14 @@ private:
     for (const std::string &type : types) {
       const std::string name = fresh();
       list += (list.empty() ? "" : ", ") + name + ": " + type;
-      values_.push_back({name, type});
+      values_.push_back({name, type, ""});
     }
     text_ += block + "(" + list + "):\n";
   }
 
   void function(unsigned index) {
-    const pool own{{"%b", "i64"}, {"%c", "i64"}, {"%d", "i32"}, {"%e", "i16"},
-                   {"%g", "i8"},  {"%h", "i1"},  {"%i", "i64"}};
+    const pool own{{"%b", "i64", ""}, {"%c", "i64", ""}, {"%d", "i32", ""}, {"%e", "i16", ""},
+                   {"%g", "i8", ""},  {"%h", "i1", ""},  {"%i", "i64", ""}};
     values_ = own;
     text_ += "^entry:\n";
     const std::uint32_t count = 5U + below(40);

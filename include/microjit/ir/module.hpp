@@ -29,6 +29,10 @@
 
 namespace microjit::ir {
 
+namespace detail {
+class function_optimizer;
+}
+
 /** @brief A typed index. It is copied freely and stays valid while its module or function grows. */
 template <class Tag> struct handle {
   static constexpr std::uint32_t none = ~std::uint32_t{0};
@@ -151,6 +155,9 @@ enum class symbol_kind : std::uint8_t {
 struct effects {
   std::uint64_t reads = ~std::uint64_t{0};
   std::uint64_t writes = ~std::uint64_t{0};
+
+  /** @brief Only the arguments decide the results, and nothing else happens: a call can be left out or shared. */
+  [[nodiscard]] constexpr bool pure() const noexcept { return reads == 0U && writes == 0U; }
 };
 
 struct symbol_info {
@@ -196,6 +203,7 @@ public:
 private:
   friend class module;
   friend class builder;
+  friend class detail::function_optimizer;
 
   [[nodiscard]] reloco::result<void> try_add_value(value_kind kind, type t, std::uint32_t definition) noexcept {
     return values_.try_push_back(value_info{definition, t, kind});
@@ -265,6 +273,7 @@ public:
 
 private:
   friend class builder;
+  friend class detail::function_optimizer;
 
   explicit module(reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, const profile &p, group_set groups,
                   limits most) noexcept
@@ -300,14 +309,15 @@ public:
   void skip(std::size_t count) noexcept { at_ += count; }
   void values(std::size_t count) noexcept {
     for (; count > 0U; --count) {
-      on_value_(value{words_[at_++]});
+      on_value_(at_++);
     }
   }
   void rest() noexcept { values(words_.size() - at_); }
   void target() noexcept {
-    const block to{words_[at_++]};
-    const std::uint32_t count = words_[at_++];
-    on_target_(to, count);
+    const std::size_t at = at_;
+    const std::uint32_t count = words_[at + 1U];
+    at_ += 2U;
+    on_target_(at);
     values(count);
   }
 
@@ -321,12 +331,15 @@ private:
 } // namespace detail
 
 /**
- * @brief Calls @p on_value with each value that @p in uses, and @p on_target with each block it may go to and the
- * number of arguments passed. The operands must have the form that `opcode` gives, as those from a `builder` do.
+ * @brief Goes through @p words, the operands of @p in: calls @p on_value with the place of each value, and @p on_target
+ * with the place of each block, which the number of its arguments and then those follow.
+ *
+ * The operands must have the form that `opcode` gives, as those from a `builder` do.
  */
 template <class OnValue, class OnTarget>
-void visit_operands(const function &f, const instruction &in, OnValue &&on_value, OnTarget &&on_target) noexcept {
-  detail::operand_walker walk(f.operands(in), on_value, on_target);
+void visit_operand_places(reloco::span<const std::uint32_t> words, const instruction &in, OnValue &&on_value,
+                          OnTarget &&on_target) noexcept {
+  detail::operand_walker walk(words, on_value, on_target);
   switch (in.op) {
   case opcode::load:
   case opcode::store:
@@ -364,6 +377,16 @@ void visit_operands(const function &f, const instruction &in, OnValue &&on_value
     walk.rest();
     return;
   }
+}
+
+/** @brief Calls @p on_value with each value that @p in uses, and @p on_target with each block it may go to and the
+ * number of arguments passed. */
+template <class OnValue, class OnTarget>
+void visit_operands(const function &f, const instruction &in, OnValue &&on_value, OnTarget &&on_target) noexcept {
+  const reloco::span<const std::uint32_t> words = f.operands(in);
+  visit_operand_places(
+      words, in, [&](std::size_t at) { on_value(value{words[at]}); },
+      [&](std::size_t at) { on_target(block{words[at]}, words[at + 1U]); });
 }
 
 #if MICROJIT_SHARED_PROVIDE_DEFINITIONS

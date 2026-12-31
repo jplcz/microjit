@@ -2,11 +2,12 @@
 //
 // SPDX-License-Identifier: BSD-2-Clause
 
+#include "program_runner.hpp"
 #include "random_program.hpp"
 
 #include <microjit/codegen/placement.hpp>
 #include <microjit/codegen/x86_64.hpp>
-#include <microjit/ir/interpreter.hpp>
+#include <microjit/ir/optimizer.hpp>
 #include <microjit/ir/text.hpp>
 #if defined(__x86_64__) && defined(__linux__)
 #include <microjit/os/linux.hpp>
@@ -20,10 +21,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
-#include <random>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -97,28 +95,6 @@ TEST_F(CodegenX86, SourcePositions) {
 
 #if defined(__x86_64__) && defined(__linux__)
 
-struct two_words {
-  std::uint64_t first;
-  std::uint64_t second;
-};
-
-std::uint64_t mix(std::uint32_t a, std::uint64_t b) { return (b ^ a) * 0x9E3779B97F4A7C15U + (b >> 29U); }
-two_words many(std::uint64_t a, std::uint32_t b, std::uint16_t c, std::uint8_t d, bool e, std::uint64_t f,
-               std::uint64_t g, std::uint32_t h, std::uint64_t i) {
-  const std::uint64_t all = mix(b, a) + mix(c, f) * 3U + mix(d, g) * 5U + mix(h, i) * 7U + (e ? 1U : 0U);
-  return {all, all >> 7U}; // the generated code has to ignore the upper half of the second
-}
-bool touch(unsigned char *memory, std::uint32_t n) {
-  RELOCO_UNSAFE("the programs pass the 256 bytes of the test") {
-    memory[n % 256U] = static_cast<unsigned char>(memory[n % 256U] + n + 1U);
-    return memory[n % 256U] % 2U == 1U;
-  }
-}
-
-template <class T> std::uintptr_t address(T *p) {
-  RELOCO_UNSAFE("only the number is used") { return reinterpret_cast<std::uintptr_t>(p); }
-}
-
 /// Everything that the generator can use of this CPU.
 x86_64_options this_cpu() {
   x86_64_options o;
@@ -131,18 +107,19 @@ x86_64_options this_cpu() {
 }
 
 using backend = microjit::os::linux_backend_tag;
-using memory = std::vector<unsigned char>; // 256 of them
-
-struct state {
-  numbers results;
-  memory bytes;
-  bool operator==(const state &o) const { return results == o.results && bytes == o.bytes; }
-};
-
+using microjit_test::address;
+using microjit_test::look;
+using microjit_test::many;
+using microjit_test::memory;
+using microjit_test::mix;
+using microjit_test::state;
+using microjit_test::touch;
+using microjit_test::two_words;
 /// A module, and its code in executable memory.
 class compiled {
 public:
-  explicit compiled(reloco::string_view text, const x86_64_options &options = {}) : m_(parsed(text)) {
+  explicit compiled(reloco::string_view text, const x86_64_options &options = {}) : compiled(parsed(text), options) {}
+  explicit compiled(ir::module m, const x86_64_options &options = {}) : m_(std::move(m)) {
     context_ = microjit::os::os_backend_traits<backend>::try_create_context().value();
     const auto code = try_compile_x86_64(m_, reloco::default_allocator(), options);
     EXPECT_TRUE(code.has_value()) << code.error().message;
@@ -150,6 +127,7 @@ public:
     set(externals, "mix", address(mix));
     set(externals, "many", address(many));
     set(externals, "touch", address(touch));
+    set(externals, "look", address(look));
     placed_.emplace_back(placed_code<backend>::try_place(context_, code.value(), externals).value());
     size_ = code.value().bytes.size();
   }
@@ -166,32 +144,6 @@ public:
           f(bytes.data(), a.at(0), a.at(1), static_cast<std::uint32_t>(a.at(2)), static_cast<std::uint16_t>(a.at(3)),
             static_cast<std::uint8_t>(a.at(4)), a.at(5) % 2U == 1U, a.at(6));
       results = {r.first, r.second};
-    }
-    return state{results, bytes};
-  }
-
-  state interpreted(const numbers &a, const memory &start) const {
-    memory bytes = start;
-    numbers results(2);
-    const numbers arguments{address(bytes.data()), a.at(0), a.at(1), a.at(2), a.at(3), a.at(4), a.at(5) % 2U, a.at(6)};
-    {
-      auto engine = [&](ir::symbol callee, reloco::span<const std::uint64_t> given, reloco::span<std::uint64_t> gives) {
-        if (callee == m_.find("mix").value()) {
-          gives[0] = mix(static_cast<std::uint32_t>(given[0]), given[1]);
-        } else if (callee == m_.find("many").value()) {
-          const two_words r = many(given[0], static_cast<std::uint32_t>(given[1]), static_cast<std::uint16_t>(given[2]),
-                                   static_cast<std::uint8_t>(given[3]), given[4] != 0U, given[5], given[6],
-                                   static_cast<std::uint32_t>(given[7]), given[8]);
-          gives[0] = r.first;
-          gives[1] = r.second;
-        } else {
-          gives[0] = touch(bytes.data(), static_cast<std::uint32_t>(given[1])) ? 1U : 0U;
-        }
-      };
-      ir::interpreter run(m_, engine, reloco::default_allocator());
-      const auto end = run.try_call(m_.find("f").value(), arguments, results, 10000000);
-      EXPECT_TRUE(end.has_value());
-      EXPECT_EQ(end.value(), ir::outcome::returned);
     }
     return state{results, bytes};
   }
@@ -348,43 +300,26 @@ void compare_with_interpreter(std::uint32_t first, std::uint32_t count) {
   for (std::uint32_t i = 0; i < count; ++i) {
     const std::uint32_t seed = first + i;
     const std::string text = microjit_test::random_program(seed).make();
-    const compiled c(text, seed % 2U == 0U ? modern : x86_64_options{});
-    std::mt19937_64 random(seed);
+    const ir::module m = parsed(text);
+    ir::module better = parsed(text);
+    ASSERT_TRUE(ir::try_optimize(better, reloco::default_allocator()).has_value());
+    const x86_64_options options = seed % 2U == 0U ? modern : x86_64_options{};
+    const compiled plain(parsed(text), options);
+    const compiled optimized(std::move(better), options);
+    microjit_test::random_inputs inputs(seed);
     for (int round = 0; round < 6; ++round) {
-      numbers arguments;
-      for (int k = 0; k < 7; ++k) {
-        const std::uint64_t any = random();
-        const std::uint64_t kind = random() % 4U;
-        arguments.push_back(kind == 0U ? any % 3U : kind == 1U ? ~(any % 3U) : any);
-      }
-      memory start(256);
-      for (unsigned char &byte : start) {
-        byte = static_cast<unsigned char>(random());
-      }
-      const state expected = c.interpreted(arguments, start);
-      const state found = c.native(arguments, start);
-      ASSERT_TRUE(found == expected) << "seed " << seed << ", round " << round << ": " << std::hex
-                                     << found.results.at(0) << ", " << found.results.at(1) << " instead of "
-                                     << expected.results.at(0) << ", " << expected.results.at(1)
-                                     << (found.bytes == expected.bytes ? "" : ", and other memory") << "\n"
-                                     << text;
+      inputs.next();
+      const state expected = microjit_test::interpreted(m, inputs.numbers(), inputs.bytes());
+      EXPECT_EQ(plain.native(inputs.numbers(), inputs.bytes()), expected);
+      EXPECT_EQ(optimized.native(inputs.numbers(), inputs.bytes()), expected) << "optimized";
+      ASSERT_FALSE(::testing::Test::HasFailure()) << "seed " << seed << ", round " << round << "\n" << text;
     }
   }
 }
 
 TEST_F(CodegenX86, RandomPrograms) {
-  // More: MICROJIT_TEST_SEEDS=first,count.
-  std::uint32_t first = 1;
-  std::uint32_t count = 400;
-  RELOCO_UNSAFE("nothing changes the environment meanwhile") {
-    const char *const wanted = std::getenv("MICROJIT_TEST_SEEDS");
-    std::istringstream numbers_of(wanted == nullptr ? "" : wanted);
-    char comma = 0;
-    if (wanted != nullptr) {
-      numbers_of >> first >> comma >> count;
-    }
-  }
-  compare_with_interpreter(first, count);
+  const microjit_test::seeds chosen = microjit_test::seeds_to_test(400);
+  compare_with_interpreter(chosen.first, chosen.count);
 }
 
 #endif

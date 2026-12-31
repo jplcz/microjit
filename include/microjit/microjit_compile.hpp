@@ -24,6 +24,7 @@
 #include <microjit/ir/eval.hpp>
 #include <microjit/ir/interpreter.hpp>
 #include <microjit/ir/module.hpp>
+#include <microjit/ir/optimizer.hpp>
 #include <microjit/ir/profile.hpp>
 #include <microjit/ir/text.hpp>
 #include <microjit/ir/type.hpp>
