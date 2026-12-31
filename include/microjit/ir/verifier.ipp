@@ -139,7 +139,7 @@ inline void check_access(operand_checker &check, const module &m, const instruct
   const std::uint32_t where = check.word();
   static_cast<void>(check.word()); // the offset: any will do
   check.require(where < m.regions().size(), "an access needs a region of this module");
-  check.require(!stores || where >= m.regions().size() || !m.regions()[where].read_only,
+  check.require(!stores || where >= m.regions().size() || m.regions()[where].kind != region_kind::read_only,
                 "a store into a region that is read-only");
   check.require(in.of != type::i1, "i1 cannot be loaded or stored");
   check.require(!in.flags.contains(attribute::little | attribute::big), "an access has one byte order");

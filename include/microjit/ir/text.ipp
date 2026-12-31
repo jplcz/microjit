@@ -654,18 +654,20 @@ struct text_profile {
 inline void declare_region(text_reader &in, module &m) noexcept {
   const text_site at = in.here();
   const reloco::string_view name = in.name('@', "expected the name of a region");
-  const bool read_only = in.skip_word("readonly");
+  const region_kind kind = in.skip_word("readonly")  ? region_kind::read_only
+                           : in.skip_word("private") ? region_kind::private_
+                                                     : region_kind::shared;
   if (!in.ok()) {
     return;
   }
   const reloco::optional<region> there = find_region(m, name);
   if (there) {
-    if (m.regions()[there.value().index].read_only != read_only) {
+    if (m.regions()[there.value().index].kind != kind) {
       in.fail(at, "the region was declared differently before");
     }
     return;
   }
-  const reloco::result<region> added = m.try_add_region(name, read_only);
+  const reloco::result<region> added = m.try_add_region(name, kind);
   if (!added) {
     in.fail(at, added.error(), describe(added.error()));
   }
@@ -1333,7 +1335,10 @@ MICROJIT_API reloco::result<void> try_print(const microfmt::sink &out, const mod
   }
   out.write("\n\n");
   for (const region_info &r : m.regions()) {
-    microfmt::format_to(out, "region @{}{}\n", m.name(r), r.read_only ? " readonly" : "");
+    microfmt::format_to(out, "region @{}{}\n", m.name(r),
+                        r.kind == region_kind::read_only  ? " readonly"
+                        : r.kind == region_kind::private_ ? " private"
+                                                          : "");
   }
   for (const symbol_info &s : m.symbols()) {
     if (s.kind == symbol_kind::external) {

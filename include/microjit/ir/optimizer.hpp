@@ -13,13 +13,14 @@
  * - values, comparisons and pure calls that were computed before on every way here, and conditions already tested;
  * - loads of what is known to be in memory, stores of it, and stores that are overwritten before anything reads them.
  *   Regions, and offsets from the same pointer, tell what a store may change;
+ * - in loops, what gives the same each time around, which is done before the loop;
+ * - loads and stores in loops, if the region is private. Its cells are values there, and are stored where the loop is
+ *   left and where a slow block or the exit block of a guard may see them. These blocks are copied for that.
  * - branches that are decided, blocks that nothing leads to, and block parameters that are always the same.
  *
  * What a program can see stays the same: volatile accesses, accesses with a slow block, and calls that are not pure are
  * done as often as before and in the same order, and at each exit, call and slow block the memory is as it was. Other
  * loads may be left out, so a program cannot count on one to fault.
- *
- * It does not move anything out of loops, nor keep in registers what a loop loads and stores each time around.
  *
  * It works in rounds, since one improvement makes others possible. Each takes a time nearly linear in the size of the
  * function, or somewhat more if thousands of loops are nested, and nothing recurses.
@@ -53,7 +54,9 @@
 namespace microjit::ir {
 
 struct optimizer_options {
-  std::uint32_t rounds = 4; ///< At most this many. It stops earlier when a round finds nothing.
+  std::uint32_t rounds = 4;      ///< At most this many, before and after each pass over the loops. It stops earlier
+                                 ///< when a round finds nothing.
+  std::uint32_t loop_passes = 2; ///< 0 leaves loops as they are, which may give smaller code.
 };
 
 /**
@@ -70,6 +73,8 @@ try_optimize(module &m, symbol which, reloco::allocator_ref alloc, const optimiz
                                                                         const optimizer_options &options = {}) noexcept;
 
 #if MICROJIT_SHARED_PROVIDE_DEFINITIONS
+#include "optimizer_loops.ipp"
+// Uses the one above.
 #include "optimizer.ipp"
 #endif
 

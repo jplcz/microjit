@@ -30,7 +30,7 @@ MICROJIT_API reloco::optional<symbol> module::find(reloco::string_view wanted) c
   return reloco::nullopt;
 }
 
-MICROJIT_API reloco::result<region> module::try_add_region(reloco::string_view name, bool read_only) noexcept {
+MICROJIT_API reloco::result<region> module::try_add_region(reloco::string_view name, region_kind kind) noexcept {
   if (!detail::is_name(name) || regions_.size() >= 64U) {
     return reloco::unexpected(reloco::error::invalid_argument);
   }
@@ -39,7 +39,7 @@ MICROJIT_API reloco::result<region> module::try_add_region(reloco::string_view n
       return reloco::unexpected(reloco::error::already_exists);
     }
   }
-  const region_info info{static_cast<std::uint32_t>(names_.size()), static_cast<std::uint32_t>(name.size()), read_only};
+  const region_info info{static_cast<std::uint32_t>(names_.size()), static_cast<std::uint32_t>(name.size()), kind};
   RELOCO_RETURN_IF_ERROR(names_.try_append(reloco::span<const char>(name.data(), name.size())));
   RELOCO_RETURN_IF_ERROR(regions_.try_push_back(info));
   return region{static_cast<std::uint32_t>(regions_.size() - 1U)};

@@ -18,7 +18,7 @@ a backend that you can write yourself.
 
 > **Status: early.** IR can be built from C++ or read from text, checked, interpreted, optimized, and compiled for
 > x86-64 with the System V calling convention. There is a backend for Linux programs. Other architectures, floating point
-> and atomics are still missing, and the optimizer does not improve loops as such yet.
+> and atomics are still missing.
 
 | Document | Covers |
 |---|---|

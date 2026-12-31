@@ -77,14 +77,6 @@ namespace detail {
   }
 }
 
-/** @brief Bytes that an access of type @p t may touch. A pointer has 4 or 8, by the target. */
-[[nodiscard]] constexpr std::int64_t most_bytes(type t) noexcept {
-  return t == type::f32 ? 4 : !is_integer(t) ? 8 : t <= type::i8 ? 1 : static_cast<std::int64_t>(integer_bits(t) / 8U);
-}
-
-/** @brief Bytes that an access of type @p t touches at least. */
-[[nodiscard]] constexpr std::int64_t least_bytes(type t) noexcept { return t == type::ptr ? 4 : most_bytes(t); }
-
 /** @brief Optimizes a copy of one verified function. Its steps are in the order of the members below. */
 class RELOCO_OWNER function_optimizer {
 public:
@@ -94,20 +86,28 @@ public:
                      reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept
       : m_(m), alloc_(alloc), f_(alloc, self), last_edge_(alloc), edges_(alloc), order_(alloc), reached_(alloc),
         left_(alloc), effects_(alloc), stack_(alloc), replaced_(alloc), known_(alloc), table_(alloc), facts_(alloc),
-        saved_(alloc), saved_at_(alloc), words_(alloc), pending_(alloc), live_values_(alloc),
+        saved_(alloc), saved_at_(alloc), loops_(alloc), words_(alloc), pending_(alloc), live_values_(alloc),
         live_instructions_(alloc) {}
 
-  [[nodiscard]] reloco::result<void> try_run(std::uint32_t rounds) noexcept {
+  [[nodiscard]] reloco::result<void> try_run(const optimizer_options &options) noexcept {
     const std::uint32_t body = m_.symbols_[f_.self().index].body;
     RELOCO_RETURN_IF_ERROR(try_copy(f_, m_.functions_[body]));
-    for (std::uint32_t r = 0; r < m_.regions_.size(); ++r) {
-      read_only_ |= m_.regions_[r].read_only ? std::uint64_t{1} << r : 0U;
-    }
+    read_only_ = regions_of(m_, region_kind::read_only);
     bool improved = false;
-    for (; rounds > 0U; --rounds) {
-      changed_ = false;
-      RELOCO_RETURN_IF_ERROR(try_round());
-      if (!changed_) {
+    for (std::uint32_t pass = 0;; ++pass) {
+      bool done = false;
+      for (std::uint32_t round = 0; !done && round < options.rounds; ++round) {
+        changed_ = false;
+        RELOCO_RETURN_IF_ERROR(try_round());
+        done = !changed_;
+        improved = improved || changed_;
+      }
+      // The rounds have left only blocks that can be reached.
+      if (pass >= options.loop_passes || options.rounds == 0U) {
+        break;
+      }
+      const bool better = RELOCO_TRY(try_improve_loops());
+      if (!better) {
         break;
       }
       improved = true;
@@ -137,14 +137,6 @@ private:
     std::uint32_t hash = 0;
     std::uint32_t value = none;
   };
-  /** @brief A place in memory. */
-  struct cell {
-    std::uint32_t where = 0; ///< The region.
-    std::uint32_t base = 0;
-    std::int32_t offset = 0;
-    type of = type::i32;
-    attributes order{};
-  };
   /** @brief What is in memory. */
   struct fact {
     cell at{};
@@ -167,12 +159,30 @@ private:
     return to.operands_.try_append(reloco::span<const std::uint32_t>(from.operands_));
   }
 
+  [[nodiscard]] reloco::result<bool> try_improve_loops() noexcept {
+    function made(alloc_, f_.self());
+    {
+      loop_optimizer work(m_, f_, alloc_);
+      const bool better = RELOCO_TRY(work.try_run());
+      if (!better) {
+        return false;
+      }
+      made = work.take();
+    }
+    f_ = std::move(made);
+    return true;
+  }
+
   [[nodiscard]] reloco::result<void> try_round() noexcept {
     RELOCO_RETURN_IF_ERROR(try_index());
     absorb_exits();
     dominators tree(alloc_);
     RELOCO_RETURN_IF_ERROR(tree.try_compute(f_));
     RELOCO_RETURN_IF_ERROR(try_put_in_order(tree));
+    RELOCO_RETURN_IF_ERROR(loops_.try_compute(f_, tree, reached_));
+    if (loops_.regular()) {
+      find_loop_writes();
+    }
     RELOCO_RETURN_IF_ERROR(try_prepare());
     for (std::size_t i = 0; i < order_.size(); ++i) {
       RELOCO_RETURN_IF_ERROR(try_block(tree, order_[i]));
@@ -281,7 +291,7 @@ private:
       std::uint64_t writes = 0;
       for (std::uint32_t i = f_.blocks_[b].first; i != none; i = next(i)) {
         if (!gone(i)) {
-          writes |= writes_of(f_.instructions_[i]);
+          writes |= writes_of(m_, f_, f_.instructions_[i], read_only_);
           RELOCO_RETURN_IF_ERROR(try_index_targets(i));
         }
       }
@@ -313,14 +323,6 @@ private:
       return stack_.try_push_back(to);
     }
     return {};
-  }
-
-  /** @brief The regions that @p in may write itself, without its slow block. */
-  [[nodiscard]] std::uint64_t writes_of(const instruction &in) const noexcept {
-    if (in.op == opcode::store) {
-      return std::uint64_t{1} << word(in, 0);
-    }
-    return in.op == opcode::call ? m_.symbols_[word(in, 0)].touches.writes & ~read_only_ : 0U;
   }
 
   /** @brief The edge still exists: the instruction may have been removed, or lead to fewer blocks now. */
@@ -355,6 +357,18 @@ private:
         }
       }
     }
+  }
+
+  void find_loop_writes() noexcept {
+    for (std::uint32_t b = 0; b < f_.blocks_.size(); ++b) {
+      if (reached_[b] && is_normal(b)) {
+        loops_.add_writes(b, effects_[b]);
+      }
+      for (std::uint32_t e = last_edge_[b]; f_.blocks_[b].kind == block_kind::slow && e != none; e = edges_[e].next) {
+        loops_.add_writes(f_.instructions_[edges_[e].from].parent, effects_[b]);
+      }
+    }
+    loops_.finish_writes();
   }
 
   /** @brief Blocks after what leads to them, except for loops. */
@@ -1167,7 +1181,7 @@ private:
       return {};
     case opcode::call:
       if (!m_.symbols_[word(in, 0)].touches.pure()) {
-        forget(writes_of(in));
+        forget(writes_of(m_, f_, in, read_only_));
         return {};
       }
       if (in.result_count == 0U) {
@@ -1195,30 +1209,6 @@ private:
     return {};
   }
 
-  [[nodiscard]] cell cell_of(const instruction &in) const noexcept {
-    return cell{word(in, 0), word(in, in.op == opcode::load ? 2U : 3U), static_cast<std::int32_t>(word(in, 1)), in.of,
-                in.flags & (attribute::little | attribute::big)};
-  }
-  [[nodiscard]] static bool same(const cell &a, const cell &b) noexcept {
-    return a.where == b.where && a.base == b.base && a.offset == b.offset && a.of == b.of && a.order == b.order;
-  }
-  /** @brief They may have a byte in common. */
-  [[nodiscard]] static bool may_touch(const cell &a, const cell &b) noexcept {
-    if (a.where != b.where || a.base != b.base) {
-      return a.where == b.where;
-    }
-    const std::int64_t apart = std::int64_t{b.offset} - a.offset;
-    // Addresses of 32 bits wrap around.
-    constexpr std::int64_t most = 0x7FFFFFFF;
-    return apart > most || apart < -most || (apart < most_bytes(a.of) && -apart < most_bytes(b.of));
-  }
-  /** @brief All that @p a touches is touched by @p b. */
-  [[nodiscard]] static bool is_inside(const cell &a, const cell &b) noexcept {
-    const std::int64_t apart = std::int64_t{a.offset} - b.offset;
-    return a.where == b.where && a.base == b.base &&
-           ((apart == 0 && a.of == b.of) || (apart >= 0 && apart + most_bytes(a.of) <= least_bytes(b.of)));
-  }
-
   /** @brief Drops the facts that @p stale is true for. */
   template <class Stale> void forget_if(Stale &&stale) noexcept {
     std::size_t kept = 0;
@@ -1238,7 +1228,7 @@ private:
   }
   [[nodiscard]] std::uint32_t remembered(const cell &at) const noexcept {
     for (std::size_t k = 0; k < facts_.size(); ++k) {
-      if (same(facts_[k].at, at)) {
+      if (same_cell(facts_[k].at, at)) {
         return facts_[k].value;
       }
     }
@@ -1247,7 +1237,7 @@ private:
   [[nodiscard]] reloco::result<void> try_remember(const cell &at, std::uint32_t v) noexcept {
     if (facts_.size() >= most_facts) {
       const fact oldest = facts_[0];
-      forget_if([&](const fact &each) { return same(each.at, oldest.at); });
+      forget_if([&](const fact &each) { return same_cell(each.at, oldest.at); });
     }
     return facts_.try_push_back(fact{at, v});
   }
@@ -1260,7 +1250,7 @@ private:
     if (in.flags.contains(attribute::volatile_)) {
       return {};
     }
-    const cell at = cell_of(in);
+    const cell at = cell_of(f_, in);
     const std::uint32_t v = remembered(at);
     if (v != none) {
       static_cast<void>(becomes(i, v));
@@ -1270,7 +1260,7 @@ private:
   }
 
   [[nodiscard]] reloco::result<void> try_reuse_store(std::uint32_t i, const instruction &in) noexcept {
-    const cell at = cell_of(in);
+    const cell at = cell_of(f_, in);
     const bool plain = !in.flags.intersects(attribute::has_slow | attribute::volatile_);
     if (plain && remembered(at) == word(in, 2)) {
       remove(i);
@@ -1312,7 +1302,7 @@ private:
       keep_saved(there);
     }
     if (loop) {
-      forget(all_writes_);
+      forget(loops_.regular() ? loops_.writes(b) : all_writes_);
     }
     keep_available(tree, b);
     return {};
@@ -1341,7 +1331,7 @@ private:
   [[nodiscard]] bool is_saved(range there, const fact &wanted) const noexcept {
     for (std::uint32_t k = 0; k < there.count; ++k) {
       const fact each = saved_[std::size_t{there.first} + k];
-      if (each.value == wanted.value && same(each.at, wanted.at)) {
+      if (each.value == wanted.value && same_cell(each.at, wanted.at)) {
         return true;
       }
     }
@@ -1470,7 +1460,7 @@ private:
       } else if (in.op == opcode::guard || in.op == opcode::detour || in.flags.contains(attribute::has_slow)) {
         pending_.clear(); // the function may end there, with the memory as it is
       } else if (in.op == opcode::load) {
-        const cell at = cell_of(in);
+        const cell at = cell_of(f_, in);
         expect_if([&](const cell &each) { return !may_touch(each, at); });
       } else {
         RELOCO_RETURN_IF_ERROR(try_drop_store(i, in));
@@ -1479,7 +1469,7 @@ private:
     return {};
   }
   [[nodiscard]] reloco::result<void> try_drop_store(std::uint32_t i, const instruction &in) noexcept {
-    const cell at = cell_of(in);
+    const cell at = cell_of(f_, in);
     for (std::size_t k = 0; k < pending_.size(); ++k) {
       if (is_inside(at, pending_[k]) && !in.flags.contains(attribute::volatile_)) {
         remove(i);
@@ -1797,6 +1787,7 @@ private:
   reloco::vector<fact> facts_;             ///< What is in memory at the place we are at.
   reloco::vector<fact> saved_;             ///< The same at the ends of blocks.
   reloco::vector<range> saved_at_;         ///< By block, its part of `saved_`.
+  loop_tree loops_;
   reloco::vector<std::uint32_t> words_;
   reloco::vector<cell> pending_; ///< Will be overwritten, and not read before.
   reloco::vector<bool> live_values_;
@@ -1815,7 +1806,7 @@ MICROJIT_API reloco::expected<void, problem> try_optimize(module &m, symbol whic
     return reloco::unexpected(fine.error());
   }
   detail::function_optimizer work(m, which, alloc);
-  const auto done = work.try_run(options.rounds);
+  const auto done = work.try_run(options);
   if (!done) {
     return reloco::unexpected(problem{done.error(), "out of memory"});
   }

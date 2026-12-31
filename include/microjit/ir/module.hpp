@@ -31,7 +31,8 @@ namespace microjit::ir {
 
 namespace detail {
 class function_optimizer;
-}
+class loop_optimizer;
+} // namespace detail
 
 /** @brief A typed index. It is copied freely and stays valid while its module or function grows. */
 template <class Tag> struct handle {
@@ -169,10 +170,18 @@ struct symbol_info {
   std::uint32_t body = 0; ///< The function, unless it is an external.
 };
 
+enum class region_kind : std::uint8_t {
+  shared,    ///< Other threads may use it, too.
+  read_only, ///< Nothing writes it while the code runs.
+  /** Only the code and what it calls use it while the code runs. Whatever a function loads or stores there, at a
+   * distance from one of its arguments, may be loaded and stored at any time while it runs. */
+  private_,
+};
+
 struct region_info {
   std::uint32_t name = 0;
   std::uint32_t name_size = 0;
-  bool read_only = false;
+  region_kind kind = region_kind::shared;
 };
 
 /** @brief What a module may grow to, so that untrusted input cannot use up the memory. */
@@ -204,6 +213,7 @@ private:
   friend class module;
   friend class builder;
   friend class detail::function_optimizer;
+  friend class detail::loop_optimizer;
 
   [[nodiscard]] reloco::result<void> try_add_value(value_kind kind, type t, std::uint32_t definition) noexcept {
     return values_.try_push_back(value_info{definition, t, kind});
@@ -238,7 +248,7 @@ public:
   /** @brief Adds a region, of which there can be 64. Names are unique among regions and among symbols, and
    * consist of letters, digits, `_`, `.` and `$`. */
   [[nodiscard]] MICROJIT_API reloco::result<region> try_add_region(reloco::string_view name,
-                                                                   bool read_only = false) noexcept;
+                                                                   region_kind kind = region_kind::shared) noexcept;
   /** @brief Declares a host function. */
   [[nodiscard]] MICROJIT_API reloco::result<symbol> try_add_external(reloco::string_view name,
                                                                      reloco::span<const type> parameters,
@@ -274,6 +284,7 @@ public:
 private:
   friend class builder;
   friend class detail::function_optimizer;
+  friend class detail::loop_optimizer;
 
   explicit module(reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, const profile &p, group_set groups,
                   limits most) noexcept

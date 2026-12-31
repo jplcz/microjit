@@ -30,7 +30,7 @@ public:
   explicit random_program(std::uint32_t seed) : random_(seed) {}
 
   std::string make() {
-    text_ = "profile kernel.1\nregion @m\nregion @ctx\nregion @rom readonly\n"
+    text_ = "profile kernel.1\nregion @m\nregion @ctx private\nregion @rom readonly\n"
             "external @mix(i32, i64) -> i64 pure\n"
             "external @many(i64, i32, i16, i8, i1, i64, i64, i32, i64) -> (i64, i32) pure\n"
             "external @touch(ptr, i32) -> i1 reads(@m) writes(@m)\n"

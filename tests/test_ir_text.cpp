@@ -71,6 +71,8 @@ std::string everything() {
 profile application.1 + vector     ; all operations that there are
 region @mem
 region @rom readonly
+region @own private
+region @own private
 external @helper(i32, ptr) -> (i32, i1) reads(@mem, @rom) writes(@mem)
 external @sqrt(i64) -> i64 pure
 external @unknown()

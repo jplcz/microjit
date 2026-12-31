@@ -28,7 +28,7 @@ protected:
 
   void SetUp() override {
     ASSERT_TRUE(m.try_add_region("mem").value() == mem);
-    ASSERT_TRUE(m.try_add_region("rom", true).value() == rom);
+    ASSERT_TRUE(m.try_add_region("rom", region_kind::read_only).value() == rom);
   }
 
   symbol add(reloco::string_view name, const types &parameters, const types &results,

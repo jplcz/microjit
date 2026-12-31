@@ -20,6 +20,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -44,8 +46,9 @@ std::string printed(const ir::module &m) {
   return text;
 }
 
-const std::string head = "profile kernel.1\nregion @m\nregion @ctx\nregion @rom readonly\n"
+const std::string head = "profile kernel.1\nregion @m\nregion @ctx\nregion @rom readonly\nregion @own private\n"
                          "external @pure(i32) -> i32 pure\nexternal @reads(ptr) reads(@ctx) writes(@m)\n"
+                         "external @engine(ptr, i32) -> i32 reads(@own) writes(@m)\n"
                          "external @any()\n";
 
 /// The functions of @p text after optimizing them.
@@ -303,6 +306,288 @@ slow ^slow:
   expect_body(body, body);
 }
 
+/// The same for a function of a pointer, two `i32` and an `i1`, after which there are more blocks.
+void expect_loop(const std::string &blocks, const std::string &better) {
+  const std::string start = "func @f(%p: ptr, %n: i32, %k: i32, %c: i1) -> i32 {\n^e:\n";
+  expect(start + blocks + "\n}", start + better + "\n}");
+}
+
+TEST_F(IrOptimizer, MovesOutOfLoops) {
+  // An operation, a load that is always done, and a guard. What the guard passes on is that of the first time around.
+  expect_loop(R"(
+  br ^loop(%n)
+^loop(%i: i32):
+  %in = icmp.ult.i32 %k, 100
+  guard %in, ^out(%i)
+  %step = load.i32 @ctx, %p
+  %twice = shl.i32 %k, 1
+  %by = add.i32 %step, %twice
+  %j = sub.i32 %i, %by
+  %more = icmp.sgt.i32 %j, 0
+  br_if %more, ^loop(%j), ^done
+^done:
+  ret %j
+exit ^out(%x: i32):
+  ret %x)",
+              R"(
+  %in = icmp.ult.i32 %k, 100
+  guard %in, ^out
+  %step = load.i32 @ctx, %p
+  %twice = shl.i32 %k, 1
+  %by = add.i32 %step, %twice
+  br ^loop(%n)
+^loop(%i: i32):
+  %j = sub.i32 %i, %by
+  %more = icmp.sgt.i32 %j, 0
+  br_if %more, ^loop(%j), ^done
+^done:
+  ret %j
+exit ^out:
+  ret %n)");
+}
+
+TEST_F(IrOptimizer, LeavesInLoops) {
+  const auto same = [](const std::string &blocks) { expect_loop(blocks, blocks); };
+  // The load may not be done at all, since the guard comes first; the guard may fail only after the store.
+  same(R"(
+  br ^loop(%n)
+^loop(%i: i32):
+  store.i32 @m, %i, %p
+  guard %c, ^out
+  %step = load.i32 @ctx, %p + 4
+  %j = sub.i32 %i, %step
+  %more = icmp.sgt.i32 %j, 0
+  br_if %more, ^loop(%j), ^done
+^done:
+  ret %j
+exit ^out:
+  ret 0)");
+  // The loop writes the region, elsewhere and through a call.
+  same(R"(
+  br ^loop(%n)
+^loop(%i: i32):
+  %step = load.i32 @ctx, %p
+  %j = sub.i32 %i, %step
+  call @any()
+  %more = icmp.sgt.i32 %j, 0
+  br_if %more, ^loop(%j), ^done
+^done:
+  ret %j)");
+  // Other threads may use the region, and the store may never be done.
+  same(R"(
+  br ^loop(%n)
+^loop(%i: i32):
+  %j = add.i32 %i, -1
+  br_if %c, ^then, ^next
+^then:
+  store.i32 @ctx, %j, %p
+  br ^next
+^next:
+  %more = icmp.sgt.i32 %j, 0
+  br_if %more, ^loop(%j), ^done
+^done:
+  ret %j)");
+}
+
+const std::string counting = R"(
+  br ^loop(%n)
+^loop(%i: i32):
+  %old = load.i32 @own, %p + 8
+  %few = icmp.slt.i32 %old, 9
+  guard %few, ^out
+  %new = add.i32 %old, %i
+  store.i32 @own, %new, %p + 8
+  %x = load.i32 @m, %p, when %c, else ^slow(%i)
+  %j = sub.i32 %i, %x
+  %more = icmp.sgt.i32 %j, 0
+  br_if %more, ^loop(%j), ^done
+^done:
+  ret %j
+slow ^slow(%g: i32) -> i32:
+  %got = call @engine(%p, %g)
+  resume %got
+exit ^out:
+  ret 0)";
+
+TEST_F(IrOptimizer, KeepsPrivateCellsInValues) {
+  // Everything that can see the cell finds its value: the end, the exit block, and the engine.
+  expect_loop(counting, R"(
+  %first = load.i32 @own, %p + 8
+  br ^loop(%n, %first)
+^loop(%i: i32, %old: i32):
+  %few = icmp.slt.i32 %old, 9
+  guard %few, ^out(%old)
+  %new = add.i32 %i, %old
+  %x = load.i32 @m, %p, when %c, else ^slow(%i, %new)
+  %j = sub.i32 %i, %x
+  %more = icmp.sgt.i32 %j, 0
+  br_if %more, ^loop(%j, %new), ^done
+^done:
+  store.i32 @own, %new, %p + 8
+  ret %j
+slow ^slow(%g: i32, %v: i32) -> i32:
+  store.i32 @own, %v, %p + 8
+  %got = call @engine(%p, %g)
+  resume %got
+exit ^out(%w: i32):
+  store.i32 @own, %w, %p + 8
+  ret 0)");
+}
+
+TEST_F(IrOptimizer, LeavesPrivateCellsInMemory) {
+  const auto kept = [](const std::string &from, const std::string &to) {
+    std::string text = "func @f(%p: ptr, %n: i32, %k: i32, %c: i1) -> i32 {\n^e:\n" + counting + "\n}";
+    text.replace(text.find(from), from.size(), to);
+    const std::string after = optimized(text);
+    return after.find("@own", after.find("^1")) < after.find("^2") && after.find("store.i32 @own") < after.find("^2");
+  };
+  EXPECT_FALSE(kept("resume %got", "resume %got")); // as it is, there is nothing left in the loop
+  EXPECT_TRUE(kept("resume %got", "store.i32 @own, 1, %p + 8 resume %got"));
+  EXPECT_TRUE(kept("%x = load", "call @any() %x = load"));
+  EXPECT_TRUE(kept("%x = load", "call @reads(%p) %z = call @engine(%p, 1) %x = load"));
+  EXPECT_TRUE(kept("%x = load", "store.i8 @own, 1, %p + 9 %x = load"));
+  EXPECT_TRUE(kept("%x = load", "%q = ptradd %p, %i store.i8 @own, 1, %q %x = load"));
+  EXPECT_TRUE(kept("%x = load", "%v = load.i32 @own, %p + 8, volatile %x = load"));
+  EXPECT_FALSE(kept("%x = load", "%v = load.i32 @own, %p + 12, volatile %x = load"));
+}
+
+TEST_F(IrOptimizer, WhereItCannotKnow) {
+  // Two pointers into the region, which may be the same.
+  const std::string two = R"(func @f(%p: ptr, %q: ptr, %n: i32) {
+^e:
+  br ^loop(%n)
+^loop(%i: i32):
+  %old = load.i32 @own, %p
+  %new = add.i32 %old, %i
+  store.i32 @own, %new, %q
+  %more = icmp.ne.i32 %new, 0
+  br_if %more, ^loop(%new), ^done
+^done:
+  ret
+})";
+  expect(two, two);
+  // A pointer from memory: it may be valid only while the loop does not end.
+  const std::string loaded = R"(func @f(%p: ptr, %n: i32) {
+^e:
+  %q = load.ptr @rom, %p
+  br ^loop(%n)
+^loop(%i: i32):
+  %go = icmp.ne.i32 %i, 7
+  guard %go, ^out
+  %old = load.i32 @own, %q
+  %new = add.i32 %i, %old
+  store.i32 @own, %new, %q
+  %more = icmp.ne.i32 %new, 0
+  br_if %more, ^loop(%new), ^done
+^done:
+  ret
+exit ^out:
+  ret
+})";
+  expect(loaded, loaded);
+  // The guard may leave before the load, which could fault.
+  const std::string guarded = R"(func @f(%p: ptr, %n: i32) {
+^e:
+  br ^loop(%n)
+^loop(%i: i32):
+  %go = icmp.ne.i32 %i, 7
+  guard %go, ^out
+  %step = load.i32 @rom, %p
+  %new = add.i32 %i, %step
+  %more = icmp.ne.i32 %new, 0
+  br_if %more, ^loop(%new), ^done
+^done:
+  ret
+exit ^out:
+  ret
+})";
+  expect(guarded, guarded);
+}
+
+TEST_F(IrOptimizer, PromisesOnlyWhatAllAccessesDo) {
+  const std::string text = optimized(R"(func @f(%p: ptr, %n: i32) {
+^e:
+  br ^loop(%n)
+^loop(%i: i32):
+  %a = load.i32 @own, %p, aligned
+  %b = load.i32 @own, %p + 4, aligned
+  %new = add.i32 %a, %b
+  store.i32 @own, %new, %p
+  store.i32 @own, %i, %p + 4, aligned
+  %more = icmp.ne.i32 %new, 0
+  br_if %more, ^loop(%new), ^done
+^done:
+  ret
+})");
+  EXPECT_NE(text.find("load.i32 @own, %0\n"), std::string::npos) << text;
+  EXPECT_NE(text.find("load.i32 @own, %0 + 4, aligned\n"), std::string::npos) << text;
+}
+
+/// The recompiled loop of the design document: both address checks are done once, before the loop.
+TEST_F(IrOptimizer, DesignDocument) {
+  std::ifstream file(MICROJIT_TEST_DOCUMENT);
+  std::ostringstream all;
+  all << file.rdbuf();
+  const std::string document = all.str();
+  const std::size_t function = document.find("func @rv32_10000040");
+  ASSERT_NE(function, std::string::npos);
+  const std::size_t start = document.rfind("profile", function);
+  ir::module m = parsed(document.substr(start, document.find("```", function) - start));
+  ASSERT_TRUE(ir::try_optimize(m, reloco::default_allocator()).has_value());
+  const std::string text = printed(m);
+  const std::size_t loop = text.find("\n^1(");
+  ASSERT_NE(loop, std::string::npos) << text;
+  const auto guards = [](const std::string &part) {
+    std::size_t count = 0;
+    for (std::size_t at = part.find("guard "); at != std::string::npos; at = part.find("guard ", at + 1U)) {
+      ++count;
+    }
+    return count;
+  };
+  EXPECT_EQ(guards(text.substr(0, loop)), 2U) << text;
+  EXPECT_EQ(guards(text.substr(loop)), 1U) << text;
+}
+
+TEST_F(IrOptimizer, NestedLoops) {
+  // The outer loop calls something that uses the region, the inner one does not.
+  expect_loop(R"(
+  br ^outer(%n)
+^outer(%i: i32):
+  call @any()
+  br ^inner(%k)
+^inner(%j: i32):
+  %old = load.i32 @own, %p
+  %new = add.i32 %old, %j
+  store.i32 @own, %new, %p
+  %l = sub.i32 %j, 1
+  %again = icmp.ne.i32 %l, 0
+  br_if %again, ^inner(%l), ^next
+^next:
+  %m = sub.i32 %i, 1
+  %more = icmp.ne.i32 %m, 0
+  br_if %more, ^outer(%m), ^done
+^done:
+  ret 0)",
+              R"(
+  br ^outer(%n)
+^outer(%i: i32):
+  call @any()
+  %first = load.i32 @own, %p
+  br ^inner(%k, %first)
+^inner(%j: i32, %old: i32):
+  %new = add.i32 %j, %old
+  %l = add.i32 %j, -1
+  %again = icmp.ne.i32 %l, 0
+  br_if %again, ^inner(%l, %new), ^next
+^next:
+  store.i32 @own, %new, %p
+  %m = add.i32 %i, -1
+  %more = icmp.ne.i32 %m, 0
+  br_if %more, ^outer(%m), ^done
+^done:
+  ret 0)");
+}
+
 TEST_F(IrOptimizer, RefusesWhatIsNoFunction) {
   ir::module m = parsed(head + "func @f() { ^e: ret }");
   EXPECT_FALSE(ir::try_optimize(m, m.find("pure").value(), reloco::default_allocator()).has_value());
@@ -315,6 +600,14 @@ TEST_F(IrOptimizer, KeepsTheFunctionIfMemoryRunsOut) {
   %1 = add.i32 %a, 0
   store.i32 @m, %1, %p
   store.i32 @m, 5, %p
+  br ^l(%1)
+^l(%i: i32):
+  %3 = load.i32 @own, %p
+  store.i32 @own, %i, %p
+  %4 = sub.i32 %3, 1
+  %5 = icmp.ne.i32 %4, 0
+  br_if %5, ^l(%4), ^d
+^d:
   br_if %c, ^x, ^y(%1, 3)
 ^x:
   %2 = mul.i32 %1, 8
@@ -325,7 +618,7 @@ TEST_F(IrOptimizer, KeepsTheFunctionIfMemoryRunsOut) {
   const std::string before = printed(parsed(text));
   std::size_t failed = 0;
   std::size_t done = 0;
-  for (std::size_t size = 64; size <= 32768U; size += 64) {
+  for (std::size_t size = 64; size <= 131072U; size += 128) {
     ir::module m = parsed(text);
     std::vector<std::byte> memory(size);
     RELOCO_UNSAFE("only this function uses the memory, and it outlives the optimizer") {
@@ -353,6 +646,7 @@ TEST_F(IrOptimizer, RandomPrograms) {
     ir::module better = parsed(text);
     ir::optimizer_options options;
     options.rounds = 1U + seed % 5U;
+    options.loop_passes = seed % 7U % 4U;
     ASSERT_TRUE(ir::try_optimize(better, reloco::default_allocator(), options).has_value());
     for (const ir::function &f : better.functions()) {
       const auto fine = ir::verify(better, f, reloco::default_allocator());

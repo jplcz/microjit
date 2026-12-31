@@ -10,6 +10,7 @@
 - `os/linux.hpp`: the OS backend for Linux programs.
 - `arch/x86_64/encoder.hpp`: machine code for x86-64.
 - `ir/optimizer.hpp`: an optimizer for any target. It folds constants, shares results, forwards loads and stores by
-  region, and removes dead code, stores, branches and block parameters.
+  region, and removes dead code, stores, branches and block parameters. It moves what does not change out of loops, and
+  keeps cells of regions that are declared `private` in values while a loop runs.
 - `codegen/x86_64.hpp`: the code generator for x86-64, with the register allocation in `codegen/allocation.hpp`.
 - `codegen/placement.hpp`: puts generated code into executable memory, through an OS backend.

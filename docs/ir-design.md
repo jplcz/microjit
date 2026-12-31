@@ -361,6 +361,12 @@ never touch the same bytes. So a store to guest memory does not force the guest 
 analysis could find out from two pointers. It is a promise by the frontend; a wrong one gives stale values. A region may
 be `readonly`: nothing writes it while the code runs.
 
+Or it may be `private`, as the guest registers of one thread are: only the code, and what it calls, uses it while the
+code runs. Whatever a function loads or stores there, at a fixed distance from one of its arguments, may then be loaded
+and stored at any time while the function runs. With this promise, the optimizer keeps such places in registers during a
+loop and stores them where something can see them. Without it, a store that the program would not have done could undo
+the store of another thread.
+
 **Atomics**: `atomic_load`, `atomic_store`, `atomic_rmw.<op>` (`add and or xor xchg umin umax smin smax`),
 `atomic_cmpxchg` (two results: the old value, and whether it was exchanged) and `fence`, with the orders `relaxed`,
 `acquire`, `release`, `acq_rel` and `seq_cst` of C++. Addresses must be aligned. A target that cannot do a size without
@@ -585,7 +591,7 @@ What to notice:
   registers; today's engine loads and stores them around every instruction.
 - A failing check at the first `lw` leaves with the `a0` of the *previous* iteration, which is what the guest would see.
   That is why `%a0` is a parameter of the loop although the loop overwrites it.
-- `%off` does not change in the loop, so an optimizer may move both address checks out of it. The regions tell it that
+- `%off` does not change in the loop, so the optimizer moves both address checks out of it. The regions tell it that
   the store to `@mem` does not change `@map` or `@ctx`.
 - With builder variables, the frontend writes none of the block parameters or the stores in `^leave` itself.
 
@@ -655,7 +661,7 @@ versions of microjit keep reading it.
 
 ```
 module    = "profile" name "." integer { "+" name } { region | external | function }
-region    = "region" "@" name [ "readonly" ]
+region    = "region" "@" name [ "readonly" | "private" ]
 external  = "external" "@" name "(" [ types ] ")" [ "->" results ] { effect }
 effect    = "pure" | ( "reads" | "writes" ) "(" "@" name { "," "@" name } ")"
 function  = "func" [ "host" ] "@" name "(" [ params ] ")" [ "->" results ] "{" { block } "}"
@@ -744,9 +750,13 @@ always the same. A frontend may therefore load and store guest registers around 
 stretch of code without calls and guards most of that disappears. It keeps to the guarantees above: volatile accesses,
 accesses with a slow block and calls that are not `pure` are made as often as written and in that order, and a guard,
 slow block or call finds in memory what it may read. A load that is not volatile may be left out, so its fault cannot
-be counted on. It does not yet move anything out of loops, so the address checks of the first example stay in the loop,
-and a register that a loop changes is loaded and stored each time around unless the frontend passes it as a block
-parameter.
+be counted on.
+
+In loops, it does first what gives the same each time around: operations, and those loads and guards that every
+iteration starts with. It also keeps the cells of `private` regions in values. A frontend may translate one guest
+instruction after the other, each with its loads and stores of guest registers, and the loop still has them in host
+registers. They are stored on the ways out, and at the start of slow blocks and of the exit blocks of guards, which are
+copied for that. A call in the loop that may use the region prevents this, so externals should declare their effects.
 
 Done so far: the IR with its builder, verifier, printer, parser and reference interpreter; the x86-64 generator and a
 Linux backend; the optimizer. The proposed order of the rest: Thumb-2 for Cortex-M, with a backend for memory without an
