@@ -5,7 +5,8 @@
 #pragma once
 
 /** @file riscv.hpp
- * @brief The code generator for RISC-V with 64 bits, from RV64IM on, with the standard calling convention for integers.
+ * @brief The code generators for RISC-V with 64 and 32 bits, from RV64IM and RV32IM on, with the standard calling
+ * conventions for integers (LP64 and ILP32).
  *
  * It runs on any host and needs no system; see `placement.hpp` for running what it makes. The code keeps to general
  * registers, so it can be used in a kernel. It jumps indirectly only to call externals. A function that calls others
@@ -13,6 +14,9 @@
  *
  * - An external and a `host` function have at most 2 results, in a0 and a1, as a C++ function that returns a struct
  *   of two 64-bit integers has. An `internal` one has at most 8.
+ * - With 32 bits, `i64` becomes pairs of `i32`; see `ir/lower_long.hpp`. If such a function has more than one result,
+ *   they are the members of a struct that it returns, each of them a `std::uint32_t`, or `std::uint64_t` for an `i64`.
+ *   There may be any number of them. An `internal` function has at most 8 words of results.
  * - Arguments and results of `i8` and `i16` are extended with zeros. A C++ function should take them as unsigned types.
  * - `trap` is `unimp`.
  * - A `tail_call` cannot pass more arguments on the stack (all after the eighth) than its own function was given.
@@ -27,6 +31,7 @@
 #include <microjit/codegen/selection.hpp>
 #include <microjit/detail/compat.hpp>
 #include <microjit/ir/eval.hpp>
+#include <microjit/ir/lower_long.hpp>
 #include <microjit/ir/module.hpp>
 #include <microjit/ir/verifier.hpp>
 
@@ -62,6 +67,10 @@ struct riscv_options {
  */
 [[nodiscard]] MICROJIT_API reloco::expected<machine_code, ir::problem>
 try_compile_riscv64(const ir::module &m, reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND,
+                    const riscv_options &options = {}) noexcept;
+/** @brief The same for RISC-V with 32 bits. */
+[[nodiscard]] MICROJIT_API reloco::expected<machine_code, ir::problem>
+try_compile_riscv32(const ir::module &m, reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND,
                     const riscv_options &options = {}) noexcept;
 
 #if MICROJIT_SHARED_PROVIDE_DEFINITIONS

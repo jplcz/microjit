@@ -23,8 +23,9 @@
  * - On Cortex-M, the default memory map lets code run at 0x00000000 to 0x3FFFFFFF and 0x60000000 to 0x9FFFFFFF. If the
  *   MPU is on, it has to allow execution, and writing by whoever generates code. Synchronizing uses registers that need
  *   privileged mode.
+ * - On RISC-V without a system, synchronizing is a `fence.i`, so the CPU needs Zifencei.
  * - Synchronizing covers the CPU that does it. If others run the code too, each of them needs an `isb` (and, if it has
- * an instruction cache of its own, to clear that) before it does so for the first time.
+ *   an instruction cache of its own, to clear that), or on RISC-V a `fence.i`, before it does so for the first time.
  */
 
 #include <microjit/os/backend.hpp>
@@ -73,6 +74,13 @@ inline void synchronize_flat_memory(code_range range, std::uintptr_t view) noexc
       __asm__ volatile("dsb" ::: "memory");
     }
     __asm__ volatile("isb" ::: "memory");
+  }
+}
+#elif defined(__riscv) && !defined(__linux__)
+/** @brief Lets this CPU see what it has written. Other CPUs that run the code need a `fence.i` of their own. */
+inline void synchronize_flat_memory(code_range, std::uintptr_t) noexcept {
+  RELOCO_UNSAFE("only affects caches and pipelines") {
+    __asm__ volatile("fence rw, rw\n .4byte 0x0000100F" ::: "memory"); // fence.i, which assemblers may not know
   }
 }
 #else

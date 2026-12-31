@@ -30,11 +30,34 @@ struct riscv64 {
   }
 };
 
+struct riscv32 {
+  using options = codegen::riscv_options;
+  static reloco::expected<codegen::machine_code, ir::problem> compile(const ir::module &m, const options &o) {
+    return codegen::try_compile_riscv32(m, reloco::default_allocator(), o);
+  }
+};
+
 class CodegenRiscv : public ::testing::Test {};
 
 // Generating is possible on every host.
 TEST_F(CodegenRiscv, RefusesWhatItCannotDo) { microjit_test::check_refusals<riscv64>(8); }
 TEST_F(CodegenRiscv, SourcePositions) { microjit_test::check_source_positions<riscv64>(); }
+
+// Code for 32 bits is run by the firmware in tests/firmware/.
+TEST_F(CodegenRiscv, RefusesWhatItCannotDoWith32Bits) {
+  EXPECT_STREQ(microjit_test::refusal<riscv32>(
+                   "profile kernel.1 func @f() -> (i64, i64, i64, i64, i32) { ^e: ret 1, 2, 3, 4, 5 }"),
+               "the function has more results than there are registers for them");
+  EXPECT_STREQ(
+      microjit_test::refusal<riscv32>("profile kernel.1 func @f() -> i64 { ^e: tail_call @g(1, 2, 3, 4, 5) }\n"
+                                      "func @g(%a: i64, %b: i64, %c: i64, %d: i64, %e: i32) -> i64 { ^e: ret %a }"),
+      "the tail call passes more arguments on the stack than its function was given");
+  riscv32::options tight;
+  tight.most_frame = 0;
+  EXPECT_STREQ(microjit_test::refusal<riscv32>("profile kernel.1 external @g() func @f() { ^e: call @g() ret }", tight),
+               "the function needs more stack than allowed");
+}
+TEST_F(CodegenRiscv, SourcePositionsWith32Bits) { microjit_test::check_source_positions<riscv32>(); }
 
 #if defined(__riscv) && __riscv_xlen == 64 && defined(__linux__)
 

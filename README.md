@@ -17,9 +17,9 @@ programs. It allocates only from an allocator you give it, throws nothing, and r
 a backend that you can write yourself.
 
 > **Status: early.** IR can be built from C++ or read from text, checked, interpreted, optimized, and compiled for
-> x86-64 with the System V calling convention, for AArch64, for RISC-V with 64 bits, and for Cortex-M from Armv7-M on.
-> All but the code for x86-64 has only run in an emulator so far. There are backends for Linux programs and for
-> firmware. Other architectures, floating point and atomics are still missing.
+> x86-64 with the System V calling convention, for AArch64, for RISC-V with 64 and 32 bits, and for Cortex-M from
+> Armv7-M on. All but the code for x86-64 has only run in an emulator so far. There are backends for Linux programs and
+> for firmware. Other architectures, floating point and atomics are still missing.
 
 | Document | Covers |
 |---|---|
@@ -78,7 +78,7 @@ port. `static_assert(microjit::os::is_os_backend_v<my_tag>)` tells whether a por
 
 Two backends exist: `microjit/os/linux.hpp` for Linux programs, and `microjit/os/flat_memory.hpp` for systems without an
 MMU, which puts code into a range of RAM that you set aside. `tests/firmware/` is a complete example of the latter: a
-program for a Cortex-M that compiles IR and runs it, with nothing below it.
+program for a Cortex-M or a RISC-V CPU with 32 bits that compiles IR and runs it, with nothing below it.
 
 ## Development
 

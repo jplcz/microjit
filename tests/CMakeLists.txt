@@ -71,12 +71,42 @@ target_compile_options(jplcz_microjit_freestanding_check PRIVATE
     "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/freestanding_port.hpp\"")
 target_link_options(jplcz_microjit_freestanding_check PRIVATE -nostdlib "LINKER:--no-undefined")
 
-# The same as real firmware: for a Cortex-M3 without any system, on boards that QEMU emulates (M3, M4 and M7). It is built
-# next to the tests for 32-bit Arm, whose C++ headers it borrows.
-find_program(JPLCZ_MICROJIT_QEMU_SYSTEM_ARM qemu-system-arm)
-if(CMAKE_SYSTEM_PROCESSOR STREQUAL "armv7" AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
-        AND CMAKE_CROSSCOMPILING_EMULATOR AND JPLCZ_MICROJIT_QEMU_SYSTEM_ARM)
+# The same as real firmware: for a Cortex-M3 and for RISC-V with 32 bits, without any system, on boards that QEMU emulates
+# (M3, M4 and M7, and `virt`). It is built next to the tests for 32-bit Arm, whose C++ headers it borrows.
+#
+#   _jplcz_microjit_firmware(<name> <linker script> <file for the CPU> <flags for the CPU>...)
+function(_jplcz_microjit_firmware name script source)
     set(_firmware "${CMAKE_CURRENT_SOURCE_DIR}/firmware")
+    add_executable(${name} firmware/firmware.cpp firmware/startup.c firmware/${source} "${_programs}")
+    set_target_properties(${name} PROPERTIES CXX_EXTENSIONS OFF LINK_DEPENDS "${_firmware}/${script}")
+    target_link_libraries(${name} PRIVATE jplcz_microjit::microjit jplcz_microjit_warnings)
+    target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/firmware")
+    # CMake leaves out directories that the compiler already knows, but for this CPU it does not know them.
+    foreach(directory "${_firmware}/libc" ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES})
+        target_compile_options(${name} PRIVATE "SHELL:-isystem \"${directory}\"")
+    endforeach()
+    # The headers expect _GNU_SOURCE, which Clang does not define for every target.
+    target_compile_definitions(${name} PRIVATE
+        RELOCO_KERNEL=1 MICROFMT_DISABLE_ASSERT_STDIO=1 _GLIBCXX_NO_ASSERTIONS "$<$<COMPILE_LANGUAGE:CXX>:_GNU_SOURCE>")
+    target_compile_options(${name} PRIVATE ${ARGN} -Os -ffunction-sections -fdata-sections
+        "$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti;-fno-threadsafe-statics>"
+        "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/freestanding_port.hpp\">")
+    target_link_options(${name} PRIVATE ${ARGN} -nostdlib -static "LINKER:-T,${_firmware}/${script},--gc-sections")
+endfunction()
+
+#   _jplcz_microjit_firmware_test(<target> <board> <emulator> <arguments>...)
+function(_jplcz_microjit_firmware_test target board emulator)
+    add_test(NAME firmware.${board} COMMAND "${emulator}" -M ${board} ${ARGN} -display none -monitor none -serial none
+        -semihosting-config enable=on,target=native -kernel "$<TARGET_FILE:${target}>")
+    set_tests_properties(firmware.${board} PROPERTIES PASS_REGULAR_EXPRESSION "all programs agree"
+        FAIL_REGULAR_EXPRESSION "FAILED" TIMEOUT 900)
+endfunction()
+
+find_program(JPLCZ_MICROJIT_QEMU_SYSTEM_ARM qemu-system-arm)
+find_program(JPLCZ_MICROJIT_QEMU_SYSTEM_RISCV32 qemu-system-riscv32)
+if(CMAKE_SYSTEM_PROCESSOR STREQUAL "armv7" AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CROSSCOMPILING_EMULATOR
+        AND (JPLCZ_MICROJIT_QEMU_SYSTEM_ARM OR JPLCZ_MICROJIT_QEMU_SYSTEM_RISCV32))
+    enable_language(C)
     add_executable(jplcz_microjit_make_programs firmware/make_programs.cpp)
     target_link_libraries(jplcz_microjit_make_programs PRIVATE jplcz_microjit::microjit jplcz_microjit_warnings)
     set(_programs "${CMAKE_CURRENT_BINARY_DIR}/firmware/programs.inc")
@@ -84,30 +114,21 @@ if(CMAKE_SYSTEM_PROCESSOR STREQUAL "armv7" AND CMAKE_CXX_COMPILER_ID STREQUAL "C
     add_custom_command(OUTPUT "${_programs}"
         COMMAND jplcz_microjit_make_programs "${_programs}" 1 100
         DEPENDS jplcz_microjit_make_programs VERBATIM)
+    add_custom_target(jplcz_microjit_programs DEPENDS "${_programs}")
 
-    enable_language(C)
-    add_executable(jplcz_microjit_firmware firmware/firmware.cpp firmware/startup.c "${_programs}")
-    set_target_properties(jplcz_microjit_firmware PROPERTIES
-        CXX_EXTENSIONS OFF LINK_DEPENDS "${_firmware}/cortex_m.ld")
-    target_link_libraries(jplcz_microjit_firmware PRIVATE jplcz_microjit::microjit jplcz_microjit_warnings)
-    target_include_directories(jplcz_microjit_firmware PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/firmware")
-    # CMake leaves out directories that the compiler already knows, but for this CPU it does not know them.
-    foreach(directory "${_firmware}/libc" ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES})
-        target_compile_options(jplcz_microjit_firmware PRIVATE "SHELL:-isystem \"${directory}\"")
-    endforeach()
-    target_compile_definitions(jplcz_microjit_firmware PRIVATE
-        RELOCO_KERNEL=1 MICROFMT_DISABLE_ASSERT_STDIO=1 _GLIBCXX_NO_ASSERTIONS)
-    set(_cortex_m --target=thumbv7m-none-eabi -mcpu=cortex-m3 -mfloat-abi=soft)
-    target_compile_options(jplcz_microjit_firmware PRIVATE ${_cortex_m} -Os -ffunction-sections -fdata-sections
-        "$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti;-fno-threadsafe-statics>"
-        "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/freestanding_port.hpp\">")
-    target_link_options(jplcz_microjit_firmware PRIVATE ${_cortex_m} -nostdlib -static
-        "LINKER:-T,${_firmware}/cortex_m.ld,--gc-sections")
-    foreach(board mps2-an385 mps2-an386 mps2-an500)
-        add_test(NAME firmware.${board} COMMAND "${JPLCZ_MICROJIT_QEMU_SYSTEM_ARM}" -M ${board} -display none
-            -monitor none -serial none -semihosting-config enable=on,target=native
-            -kernel "$<TARGET_FILE:jplcz_microjit_firmware>")
-        set_tests_properties(firmware.${board} PROPERTIES PASS_REGULAR_EXPRESSION "all programs agree"
-            FAIL_REGULAR_EXPRESSION "FAILED" TIMEOUT 900)
-    endforeach()
+    if(JPLCZ_MICROJIT_QEMU_SYSTEM_ARM)
+        _jplcz_microjit_firmware(jplcz_microjit_firmware cortex_m.ld cortex_m.c
+            --target=thumbv7m-none-eabi -mcpu=cortex-m3 -mfloat-abi=soft)
+        add_dependencies(jplcz_microjit_firmware jplcz_microjit_programs)
+        foreach(board mps2-an385 mps2-an386 mps2-an500)
+            _jplcz_microjit_firmware_test(jplcz_microjit_firmware ${board} "${JPLCZ_MICROJIT_QEMU_SYSTEM_ARM}")
+        endforeach()
+    endif()
+    if(JPLCZ_MICROJIT_QEMU_SYSTEM_RISCV32)
+        _jplcz_microjit_firmware(jplcz_microjit_firmware_riscv32 riscv.ld riscv.c
+            --target=riscv32-unknown-elf -march=rv32ima -mabi=ilp32 -mcmodel=medany)
+        add_dependencies(jplcz_microjit_firmware_riscv32 jplcz_microjit_programs)
+        _jplcz_microjit_firmware_test(jplcz_microjit_firmware_riscv32 virt "${JPLCZ_MICROJIT_QEMU_SYSTEM_RISCV32}"
+            -cpu max -bios none)
+    endif()
 endif()

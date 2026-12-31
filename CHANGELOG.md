@@ -9,7 +9,7 @@
 - `ir/interpreter.hpp`: the reference interpreter, which runs verified IR without generating code.
 - `os/linux.hpp`: the OS backend for Linux programs.
 - `os/flat_memory.hpp`: the backend for systems without an MMU, such as firmware. It needs neither locks nor a system,
-  and cleans the caches of Cortex-M CPUs that have them.
+  and cleans the caches of Cortex-M CPUs that have them. On RISC-V it uses `fence.i`.
 - `arch/x86_64/encoder.hpp`: machine code for x86-64.
 - `arch/aarch64/encoder.hpp`: machine code for AArch64.
 - `arch/riscv/encoder.hpp`: machine code for RISC-V with 32 or 64 bits.
@@ -23,8 +23,8 @@
 - `codegen/thumb.hpp`: the code generator for Cortex-M from Armv7-M on, with Arm's calling convention for C++.
 - `codegen/aarch64.hpp`: the code generator for AArch64. It shares the order of blocks, moves, branches and slow blocks
   with the one for Cortex-M, in `codegen/generator.hpp`.
-- `codegen/riscv.hpp`: the code generator for RISC-V with 64 bits. It uses Zba, Zbb and Zicond if it is told that the
-  CPU has them.
+- `codegen/riscv.hpp`: the code generators for RISC-V with 64 and with 32 bits. They use Zba, Zbb and Zicond if they are
+  told that the CPU has them.
 - `codegen/selection.hpp`: finds the operations that the instruction using them can do as well, for any target. On
   x86-64, addresses with a shifted index, shifted sums, and comparisons, also with memory.
 - `codegen/placement.hpp`: puts generated code into executable memory, through an OS backend.

@@ -7,7 +7,8 @@
  *
  * A register holds an `i32` extended with its sign, as the instructions for 32 bits leave it and the calling convention
  * wants it, and a value of fewer bits extended with zeros. In both forms, comparing whole registers without a sign
- * compares the values; for an `i32`, comparing with the sign does as well.
+ * compares the values; for an `i32`, comparing with the sign does as well. Registers of 32 bits have no room above an
+ * `i32`, so there it is what an `i64` is to those of 64.
  */
 
 namespace detail::rv {
@@ -39,25 +40,6 @@ inline constexpr reloco::array<std::uint8_t, passed_in_registers> argument_numbe
 /** t0, t1 and a0 to a7; s1 to s11. */
 inline constexpr register_file homes{0x0003FC60U, 0x0FFC0200U, argument_numbers};
 
-/** @brief How many bits of a value count. */
-[[nodiscard]] constexpr unsigned bits_of(type t) noexcept {
-  return ir::is_integer(t) ? ir::integer_bits(t) : t == type::f32 ? 32U : 64U;
-}
-
-[[nodiscard]] constexpr access access_of(type t) noexcept {
-  switch (bits_of(t)) {
-  case 1:
-  case 8:
-    return access::u8;
-  case 16:
-    return access::u16;
-  case 32:
-    return access::s32;
-  default:
-    return access::w64;
-  }
-}
-
 /** @brief A comparison of two registers. */
 struct truth {
   cond c = cond::equal;
@@ -79,7 +61,7 @@ struct machine {
     return t;
   }
   [[nodiscard]] static constexpr std::uint64_t held(type t, std::uint64_t bits) noexcept {
-    return bits_of(t) == 32U && (bits >> 31U & 1U) != 0U ? bits | 0xFFFFFFFF00000000U : bits;
+    return (t == type::i32 || t == type::f32) && (bits >> 31U & 1U) != 0U ? bits | 0xFFFFFFFF00000000U : bits;
   }
 };
 
@@ -89,14 +71,47 @@ struct literal {
   ir::symbol to{};
 };
 
+/**
+ * @brief The words in which a function takes its arguments, or has its results: the first eight are a0 to a7, and the
+ * rest is on the stack.
+ *
+ * It goes through the types that the function had before `i64` became pairs, if it did.
+ */
+class word_counter {
+public:
+  /** @brief The word for a value: the first of two for an `i64`, which is at a multiple of 8 on the stack. */
+  [[nodiscard]] std::uint32_t next(bool is_pair) noexcept {
+    if (is_pair && words_ > passed_in_registers) {
+      words_ += words_ % 2U;
+    }
+    const std::uint32_t at = words_;
+    words_ += is_pair ? 2U : 1U;
+    return at;
+  }
+  /** @brief The same in a struct, where it always is at a multiple of 8. */
+  [[nodiscard]] std::uint32_t next_member(bool is_pair) noexcept {
+    words_ += is_pair ? words_ % 2U : 0U;
+    return next(is_pair);
+  }
+  void skip() noexcept { ++words_; }
+  [[nodiscard]] std::uint32_t words() const noexcept { return words_; }
+
+private:
+  std::uint32_t words_ = 0;
+};
+
 /** @brief Generates the code of one function. */
 class RELOCO_OWNER function_generator : public generator_base<function_generator, machine> {
 public:
-  function_generator(encoder &e RELOCO_LIFETIMEBOUND, const ir::module &m RELOCO_LIFETIMEBOUND,
-                     const ir::function &f RELOCO_LIFETIMEBOUND,
+  /** @p before is the module with `i64`, and @p m what it has become for registers of 32 bits, or else the same. */
+  function_generator(encoder &e RELOCO_LIFETIMEBOUND, width registers, const ir::module &before RELOCO_LIFETIMEBOUND,
+                     const ir::module &m RELOCO_LIFETIMEBOUND, const ir::function &f RELOCO_LIFETIMEBOUND,
                      reloco::span<const label> functions RELOCO_LIFETIMEBOUND, const riscv_options &options,
                      machine_code &out RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept
-      : generator_base(e, m, f, out, alloc), functions_(functions), options_(options), literals_(alloc) {}
+      : generator_base(e, m, f, out, alloc), before_(before), functions_(functions), options_(options),
+        size_(registers == width::w64 ? 64U : 32U), literals_(alloc), words_(alloc) {
+    word_bytes_ = size_ / 8U;
+  }
 
 private:
   friend generator_base;
@@ -105,7 +120,78 @@ private:
     selection_rules rules;
     rules.compare_and_use = true;
     rules.most_sum_shift = options_.zba ? 3 : 0;
+    rules.pointer_bits = size_;
     return rules;
+  }
+
+  // --- Sizes ---
+
+  /** @brief How many bits of a value count. */
+  [[nodiscard]] unsigned bits_of(type t) const noexcept {
+    return ir::is_integer(t) ? ir::integer_bits(t) : t == type::f32 ? 32U : size_;
+  }
+  /** @brief An `i32` or `f32` that does not fill a register. */
+  [[nodiscard]] bool is_half(type t) const noexcept { return size_ == 64U && bits_of(t) == 32U; }
+  [[nodiscard]] access access_of(type t) const noexcept {
+    switch (bits_of(t)) {
+    case 1:
+    case 8:
+      return access::u8;
+    case 16:
+      return access::u16;
+    case 32:
+      return access::s32;
+    default:
+      return access::w64;
+    }
+  }
+  /** @brief For whole registers. */
+  [[nodiscard]] access whole() const noexcept { return size_ == 64U ? access::w64 : access::s32; }
+
+  // --- Calling conventions ---
+
+  [[nodiscard]] bool is_internal(ir::symbol s) const noexcept {
+    return m_.symbols()[s.index].kind == ir::symbol_kind::internal;
+  }
+  [[nodiscard]] bool is_pair(type t) const noexcept { return size_ == 32U && t == type::i64; }
+  /** @brief The results are in a struct in memory, whose address is the first argument. */
+  [[nodiscard]] bool returns_struct(ir::symbol s) noexcept {
+    return size_ == 32U && !is_internal(s) && before_.symbols()[s.index].shape.result_count > 1U &&
+           place_results(s) > 2U;
+  }
+  /** @brief Fills `words_` with the word for each argument of @p s, and returns how many words there are. */
+  [[nodiscard]] std::uint32_t place_arguments(ir::symbol s) noexcept {
+    const bool in_struct = returns_struct(s);
+    words_.clear();
+    word_counter count;
+    if (in_struct) {
+      count.skip();
+    }
+    const ir::module &m = is_internal(s) ? m_ : before_;
+    for (const type t : m.parameters(m.symbols()[s.index].shape)) {
+      const std::uint32_t at = count.next(is_pair(t));
+      add_words(at, is_pair(t));
+    }
+    return count.words();
+  }
+  /** @brief The same for the results: in registers, or in the struct. */
+  [[nodiscard]] std::uint32_t place_results(ir::symbol s) noexcept {
+    words_.clear();
+    word_counter count;
+    const ir::module &m = is_internal(s) ? m_ : before_;
+    for (const type t : m.results(m.symbols()[s.index].shape)) {
+      const std::uint32_t at = count.next_member(is_pair(t));
+      add_words(at, is_pair(t));
+    }
+    return count.words();
+  }
+  void add_words(std::uint32_t at, bool both) noexcept {
+    const auto added = words_.try_push_back(at);
+    check(added);
+    if (both) {
+      const auto more = words_.try_push_back(at + 1U);
+      check(more);
+    }
   }
 
   // --- The frame, and above it the registers that were saved ---
@@ -116,21 +202,26 @@ private:
   [[nodiscard]] static constexpr reg argument(std::uint32_t i) noexcept {
     return static_cast<reg>(static_cast<std::uint32_t>(reg::a0) + i);
   }
-  /** @brief The argument @p i that this function was given. */
+  [[nodiscard]] place result_address() const noexcept { return own_word(0); }
+  /** @brief The word @p i of the arguments that this function was given. */
   [[nodiscard]] place given(std::uint32_t i) const noexcept {
     return i < passed_in_registers ? in_register(argument(i))
                                    : on_stack(frame_ + bytes(pushed_ + (i - passed_in_registers)));
   }
 
   void lay_out_frame() noexcept {
-    std::uint32_t outgoing = 0;
+    std::size_t outgoing = 0;
     bool calls = false;
     for (const ir::instruction &in : f_.instructions()) {
-      if (in.op == opcode::call) { // the arguments of a tail call go where those of this function are
-        calls = true;
-        const std::uint32_t needed = words_on_stack(in.operand_count - 1U);
-        outgoing = outgoing < needed ? needed : outgoing;
+      if (in.op != opcode::call) {
+        continue; // the arguments of a tail call go where those of this function are
       }
+      calls = true;
+      const ir::symbol callee{word(in, 0)};
+      const std::uint32_t arguments = words_on_stack(place_arguments(callee));
+      const std::uint32_t results = returns_struct(callee) ? place_results(callee) : 0U;
+      const std::size_t needed = std::size_t{arguments} + arguments % 2U + results;
+      outgoing = outgoing < needed ? needed : outgoing;
     }
     if (calls) {
       push(reg::ra);
@@ -139,9 +230,12 @@ private:
     for (std::uint32_t left = homes_.used() & homes.kept; left != 0U; left &= left - 1U) {
       push(static_cast<reg>(reloco::trailing_zeros(left)));
     }
-    std::size_t size = arrange_stack(outgoing, 0);
-    size += (size + pushed_) % 2U; // sp is always a multiple of 16
-    if (size > options_.most_frame / 8U || size > 1U << 20U) {
+    outgoing += outgoing % 2U;
+    std::size_t size = arrange_stack(outgoing, returns_struct(f_.self()) ? 1U : 0U);
+    while ((size + pushed_) * word_bytes_ % 16U != 0U) { // as sp always is
+      ++size;
+    }
+    if (size > options_.most_frame / word_bytes_ || size > 1U << 20U) {
       refuse("the function needs more stack than allowed");
       return;
     }
@@ -163,20 +257,24 @@ private:
     const std::int32_t first = first_step();
     move_stack(-first);
     for (std::size_t i = 0; i < pushed_; ++i) {
-      e_.store(access::w64, saves_[i], reg::sp, save_offset(i));
+      e_.store(whole(), saves_[i], reg::sp, save_offset(i));
     }
     if (pushed_ > 0U && saves_[0] == reg::ra) {
       e_.alu(op_imm::add, reg::fp, reg::sp, first);
     }
     move_stack(first - frame_ - bytes(pushed_));
+    if (returns_struct(f_.self())) {
+      copy(result_address(), in_register(reg::a0));
+    }
     const ir::block_info entry = f_.blocks()[0];
-    const bool host = m_.symbols()[f_.self().index].kind == ir::symbol_kind::host;
+    static_cast<void>(place_arguments(f_.self()));
     for (std::uint32_t i = 0; i < entry.shape.parameter_count && !failed_; ++i) {
       const std::uint32_t v = entry.first_parameter + i;
-      if (host) {
-        clear_above(f_.values()[v].of, given(i));
+      const place from = given(words_[i]);
+      if (!is_internal(f_.self())) {
+        clear_above(f_.values()[v].of, from);
       }
-      add_move(home(v), given(i));
+      add_move(home(v), from);
     }
     do_moves();
   }
@@ -192,7 +290,7 @@ private:
   }
   /** @brief Callers extend small values, but as their type in C++ says, which may be with a sign. */
   void clear_above(type t, const place &p) noexcept {
-    if (bits_of(t) == 64U) {
+    if (bits_of(t) == size_) {
       return;
     }
     const reg r = in_some_register(p, work);
@@ -205,7 +303,7 @@ private:
     const std::int32_t first = first_step();
     move_stack(frame_ + bytes(pushed_) - first);
     for (std::size_t i = 0; i < pushed_; ++i) {
-      e_.load(access::w64, saves_[i], reg::sp, save_offset(i));
+      e_.load(whole(), saves_[i], reg::sp, save_offset(i));
     }
     move_stack(first);
   }
@@ -236,7 +334,7 @@ private:
       e_.load_immediate(to, from.bits);
     } else if (from.where == place::kind::stack) {
       const address at = reach(reg::sp, from.offset, far_base);
-      e_.load(access::w64, to, at.base, at.offset);
+      e_.load(whole(), to, at.base, at.offset);
     } else if (from.in != to) {
       e_.move(to, from.in);
     }
@@ -249,7 +347,7 @@ private:
     }
     const reg r = in_some_register(from, work);
     const address at = reach(reg::sp, to.offset, far_base);
-    e_.store(access::w64, r, at.base, at.offset);
+    e_.store(whole(), r, at.base, at.offset);
   }
   /** @brief A register that holds the value: its home, `zero`, or else @p other, into which it is loaded. */
   [[nodiscard]] reg in_some_register(const place &p, reg other) noexcept {
@@ -279,14 +377,12 @@ private:
       return e_.alu(op_imm::and_, to, from, 255);
     case 16:
       if (options_.zbb) {
-        return e_.unary(unary_op::zext_h_64, to, from);
+        return e_.unary(size_ == 64U ? unary_op::zext_h_64 : unary_op::zext_h_32, to, from);
       }
-      e_.shift(shift_op::sll, to, from, 48);
-      return e_.shift(shift_op::srl, to, to, 48);
-    case 32:
-      return e_.alu(op_imm::addw, to, from, 0);
+      e_.shift(shift_op::sll, to, from, size_ - 16U);
+      return e_.shift(shift_op::srl, to, to, size_ - 16U);
     default:
-      return copy(to, in_register(from));
+      return is_half(t) ? e_.alu(op_imm::addw, to, from, 0) : copy(to, in_register(from));
     }
   }
   /** @brief What is left to do after an operation in the size of @p t: nothing for 32 and 64 bits. */
@@ -295,9 +391,9 @@ private:
       cut(t, r, r);
     }
   }
-  /** @brief The number in @p from without a sign, in 64 bits. */
+  /** @brief The number in @p from without a sign, in a whole register. */
   void extend(type t, reg to, reg from) noexcept {
-    if (bits_of(t) != 32U) {
+    if (!is_half(t)) {
       copy(to, in_register(from));
     } else if (options_.zba) {
       e_.alu(op::add_uw, to, from, reg::zero);
@@ -306,7 +402,7 @@ private:
       e_.shift(shift_op::srl, to, to, 32);
     }
   }
-  /** @brief The number in @p from with its sign, in 64 bits. */
+  /** @brief The number in @p from with its sign, in a whole register. */
   void extend_sign(type t, reg to, reg from) noexcept {
     const unsigned bits = bits_of(t);
     if (bits >= 32U) {
@@ -314,8 +410,8 @@ private:
     } else if (options_.zbb && bits >= 8U) {
       e_.unary(bits == 8U ? unary_op::sext_b : unary_op::sext_h, to, from);
     } else {
-      e_.shift(shift_op::sll, to, from, 64U - bits);
-      e_.shift(shift_op::sra, to, to, 64U - bits);
+      e_.shift(shift_op::sll, to, from, size_ - bits);
+      e_.shift(shift_op::sra, to, to, size_ - bits);
     }
   }
   /** @brief The operand as a signed number, in some register. */
@@ -337,9 +433,9 @@ private:
 
   // --- Integers ---
 
-  /** @brief @p one, or for `i32` @p other. */
-  template <class Op> [[nodiscard]] static constexpr Op sized(type t, Op one, Op other) noexcept {
-    return bits_of(t) == 32U ? other : one;
+  /** @brief @p one, or @p other for what does not fill a register. */
+  template <class Op> [[nodiscard]] Op sized(type t, Op one, Op other) const noexcept {
+    return is_half(t) ? other : one;
   }
 
   void integer(const ir::instruction &in) noexcept {
@@ -407,7 +503,7 @@ private:
       if (!subtracts && takes(in, i, opcode::integer)) {
         const reg a = in_some_register(operand(in, 1U - i), work);
         add_shifted(x, word(in, i), a);
-        if (bits_of(in.of) == 32U) {
+        if (is_half(in.of)) {
           cut(in.of, x, x);
         }
         copy(to, in_register(x));
@@ -467,7 +563,7 @@ private:
     const unsigned bits = bits_of(in.of);
     const reg a = with_sign_if(is_signed, in.of, operand(in, 0), work);
     const reg b = with_sign_if(is_signed, in.of, operand(in, 1), work_2);
-    if (bits == 64U) {
+    if (bits == size_) {
       e_.alu(is_signed ? op::mulh : op::mulhu, x, a, b);
     } else if (bits == 32U && !is_signed) {
       product_of_32(x, a, b);
@@ -612,7 +708,7 @@ private:
     if (options_.zbb) {
       e_.unary(sized(t, unary_op::clz, unary_op::clzw), to, from);
       if (bits < 32U) {
-        e_.alu(op_imm::add, to, to, -static_cast<std::int64_t>(64U - bits));
+        e_.alu(op_imm::add, to, to, -static_cast<std::int64_t>(size_ - bits));
       }
       return;
     }
@@ -672,17 +768,18 @@ private:
     e_.alu(op::add, work, work, work_2);
     e_.alu(op::and_, work, work, work_3);
     load_pattern(work_3, 0x01010101U, bits);
-    e_.alu(bits <= 32U ? op::mulw : op::mul, work, work, work_3);
-    e_.shift(bits <= 32U ? shift_op::srlw : shift_op::srl, to, work, bits <= 32U ? 24U : 56U);
+    const bool half = size_ == 64U && bits <= 32U;
+    e_.alu(half ? op::mulw : op::mul, work, work, work_3);
+    e_.shift(half ? shift_op::srlw : shift_op::srl, to, work, bits <= 32U ? 24U : 56U);
   }
 
   /** @brief May change all registers to work with but `work_3`, unless it is @p to. */
   void swap_bytes(type t, reg to, reg from) noexcept {
     const unsigned bits = bits_of(t);
     if (options_.zbb) {
-      e_.unary(unary_op::rev8_64, to, from);
-      if (bits < 64U) {
-        e_.shift(bits == 32U ? shift_op::sra : shift_op::srl, to, to, 64U - bits);
+      e_.unary(size_ == 64U ? unary_op::rev8_64 : unary_op::rev8_32, to, from);
+      if (bits < size_) {
+        e_.shift(bits == 32U ? shift_op::sra : shift_op::srl, to, to, size_ - bits);
       }
       return;
     }
@@ -706,9 +803,8 @@ private:
       e_.shift(shift_op::sll, work, work, by);
       e_.alu(op::or_, work, work, work_4);
     }
-    const bool is_long = bits == 64U;
-    e_.shift(is_long ? shift_op::srl : shift_op::srlw, work_2, work, bits / 2U);
-    e_.shift(is_long ? shift_op::sll : shift_op::sllw, work, work, bits / 2U);
+    e_.shift(sized(t, shift_op::srl, shift_op::srlw), work_2, work, bits / 2U);
+    e_.shift(sized(t, shift_op::sll, shift_op::sllw), work, work, bits / 2U);
     e_.alu(op::or_, to, work, work_2);
   }
   /** @brief Ones in every other group of @p by bits, the lowest one included. Changes `work_4`. */
@@ -740,7 +836,7 @@ private:
     const reg a = with_sign_if(is_signed, in.of, operand(in, 0), work);
     const reg b = with_sign_if(is_signed, in.of, operand(in, 1), work_2);
     const bool multiplies = what == ir::overflow_op::smul || what == ir::overflow_op::umul;
-    if (bits == 64U && !multiplies) {
+    if (bits == size_ && !multiplies) {
       const bool adds = what == ir::overflow_op::sadd;
       e_.alu(adds ? op::add : op::sub, work_3, a, b);
       // Adding a negative number has to give less, and subtracting one more.
@@ -750,11 +846,11 @@ private:
       two_results(in, work_3, work_4);
       return;
     }
-    if (bits == 64U) {
+    if (bits == size_) {
       e_.alu(op::mul, work_3, a, b);
       e_.alu(is_signed ? op::mulh : op::mulhu, work_4, a, b);
       if (is_signed) {
-        e_.shift(shift_op::sra, work, work_3, 63);
+        e_.shift(shift_op::sra, work, work_3, size_ - 1U);
         e_.alu(op::xor_, work_4, work_4, work);
       }
     } else if (!is_signed) {
@@ -1009,10 +1105,10 @@ private:
     if (by.is_constant()) {
       const std::uint64_t bits = bits_of(in.of) == 32U ? by.bits & 0xFFFFFFFFU : by.bits;
       add_number(x, base, is_signed ? ir::eval_sext(in.of, type::i64, bits) : bits);
-    } else if (!is_signed && bits_of(in.of) == 32U && options_.zba) {
+    } else if (!is_signed && is_half(in.of) && options_.zba) {
       const reg index = in_some_register(by, work_2);
       e_.alu(op::add_uw, x, index, base);
-    } else if (!is_signed && bits_of(in.of) == 32U) {
+    } else if (!is_signed && is_half(in.of)) {
       const reg index = in_some_register(by, work_2);
       extend(in.of, work_2, index);
       e_.alu(op::add, x, base, work_2);
@@ -1082,25 +1178,39 @@ private:
 
   // --- Calls ---
 
-  /** @brief The results of functions that C++ knows are in fewer registers. */
-  [[nodiscard]] std::uint32_t most_results(ir::symbol s) const noexcept {
-    return m_.symbols()[s.index].kind == ir::symbol_kind::internal ? passed_in_registers : 2U;
+  /** @brief Whether @p count words of results are more than the registers for them. */
+  [[nodiscard]] bool too_many_results(ir::symbol s, std::uint32_t count) const noexcept {
+    return count > (is_internal(s) ? passed_in_registers : 2U);
+  }
+
+  /** @brief Moves the arguments of a call to where @p callee takes them; @p in_place are its words on the stack. */
+  void pass_to(const ir::instruction &in, ir::symbol callee, bool in_place) noexcept {
+    static_cast<void>(place_arguments(callee));
+    for (std::uint32_t i = 0; i + 1U < in.operand_count && !failed_; ++i) {
+      const std::uint32_t at = words_[i];
+      const place to =
+          at < passed_in_registers || in_place ? given(at) : on_stack(bytes(std::size_t{at} - passed_in_registers));
+      add_move(to, operand(in, i + std::size_t{1}));
+    }
+    do_moves();
   }
 
   void call(const ir::instruction &in) noexcept {
     const ir::symbol callee{word(in, 0)};
-    if (in.result_count > most_results(callee)) {
+    const bool in_memory = returns_struct(callee);
+    if (!in_memory && too_many_results(callee, in.result_count)) {
       refuse("the call has more results than there are registers for them");
       return;
     }
-    for (std::uint32_t i = 0; i + 1U < in.operand_count; ++i) {
-      const place to =
-          i < passed_in_registers ? in_register(argument(i)) : on_stack(bytes(std::size_t{i} - passed_in_registers));
-      add_move(to, operand(in, i + std::size_t{1}));
+    // The struct is after the arguments on the stack.
+    const std::uint32_t on_the_stack = words_on_stack(place_arguments(callee));
+    const std::uint32_t area = on_the_stack + on_the_stack % 2U;
+    pass_to(in, callee, false);
+    if (in_memory) {
+      const address at = reach(reg::sp, bytes(area), work);
+      e_.alu(op_imm::add, reg::a0, at.base, at.offset);
     }
-    do_moves();
-    const bool external = m_.symbols()[callee.index].kind == ir::symbol_kind::external;
-    if (external) {
+    if (m_.symbols()[callee.index].kind == ir::symbol_kind::external) {
       const literal l{e_.new_label(), callee};
       const auto added = literals_.try_push_back(l);
       check(added);
@@ -1109,9 +1219,11 @@ private:
     } else {
       e_.call(functions_[callee.index]);
     }
-    for (std::uint32_t i = 0; i < in.result_count; ++i) {
-      const place from = in_register(argument(i));
-      if (external) {
+    static_cast<void>(place_results(callee));
+    for (std::uint32_t i = 0; i < in.result_count && !failed_; ++i) {
+      const std::uint32_t at = words_[i];
+      const place from = in_memory ? on_stack(bytes(std::size_t{area} + at)) : in_register(argument(at));
+      if (!is_internal(callee)) {
         clear_above(f_.values()[std::size_t{in.first_result} + i].of, from);
       }
       add_move(result(in, i), from);
@@ -1122,25 +1234,35 @@ private:
   /** @brief Both functions are internal, by the rules of the IR. */
   void tail_call(const ir::instruction &in) noexcept {
     const ir::symbol callee{word(in, 0)};
-    if (words_on_stack(in.operand_count - 1U) > words_on_stack(f_.blocks()[0].shape.parameter_count)) {
+    const std::uint32_t own = place_arguments(f_.self());
+    const std::uint32_t passed_words = place_arguments(callee);
+    if (words_on_stack(passed_words) > words_on_stack(own)) {
       refuse("the tail call passes more arguments on the stack than its function was given");
       return;
     }
-    for (std::uint32_t i = 0; i + 1U < in.operand_count; ++i) {
-      add_move(given(i), operand(in, i + std::size_t{1}));
-    }
-    do_moves();
+    pass_to(in, callee, true);
     epilogue();
     e_.jump_to_function(functions_[callee.index], work);
   }
 
   void ret(const ir::instruction &in) noexcept {
-    if (in.operand_count > most_results(f_.self())) {
+    const bool in_memory = returns_struct(f_.self());
+    if (!in_memory && too_many_results(f_.self(), in.operand_count)) {
       refuse("the function has more results than there are registers for them");
       return;
     }
-    for (std::uint32_t i = 0; i < in.operand_count; ++i) {
-      add_move(in_register(argument(i)), operand(in, i));
+    static_cast<void>(place_results(f_.self()));
+    if (in_memory) {
+      copy(work_2, result_address());
+    }
+    for (std::uint32_t i = 0; i < in.operand_count && !failed_; ++i) {
+      if (in_memory) {
+        const reg r = in_some_register(operand(in, i), work);
+        const address at = reach(work_2, bytes(words_[i]), work_3);
+        e_.store(whole(), r, at.base, at.offset);
+      } else {
+        add_move(in_register(argument(words_[i])), operand(in, i));
+      }
     }
     do_moves();
     epilogue();
@@ -1152,14 +1274,15 @@ private:
     if (literals_.empty()) {
       return;
     }
-    e_.align(8);
+    e_.align(word_bytes_);
     for (std::size_t i = 0; i < literals_.size(); ++i) {
       const literal l = literals_[i];
       e_.bind(l.at);
       const auto added = out_.addresses.try_push_back(address_slot{static_cast<std::uint32_t>(e_.size()), l.to});
       check(added);
-      e_.word(0);
-      e_.word(0);
+      for (std::size_t each = 0; each < word_bytes_; each += 4U) {
+        e_.word(0);
+      }
     }
   }
 
@@ -1214,13 +1337,37 @@ private:
     }
   }
 
+  const ir::module &before_; ///< With `i64`.
   reloco::span<const label> functions_;
   riscv_options options_;
+  unsigned size_; ///< Bits of a register.
   reloco::vector<literal> literals_;
-  reloco::array<reg, 13> saves_{}; ///< Saved registers, from the highest address down.
-  std::size_t pushed_ = 0;         ///< How many of these there are.
-  std::int32_t frame_ = 0;         ///< Bytes below them.
+  reloco::vector<std::uint32_t> words_; ///< See `place_arguments` and `place_results`.
+  reloco::array<reg, 13> saves_{};      ///< Saved registers, from the highest address down.
+  std::size_t pushed_ = 0;              ///< How many of these there are.
+  std::int32_t frame_ = 0;              ///< Bytes below them.
 };
+
+/** @brief Generates code for @p m, which @p before has become if registers have 32 bits. */
+[[nodiscard]] MICROJIT_API reloco::expected<machine_code, ir::problem>
+try_compile(const ir::module &before, const ir::module &m, width registers,
+            reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, const riscv_options &options) noexcept {
+  const auto compile = [&](distance d) noexcept {
+    return try_generate_module<machine>(
+        m, alloc, registers == width::w64 ? arch::arch_id::riscv64 : arch::arch_id::riscv32, 16,
+        encoder(alloc, registers, d),
+        [&](encoder &e, const ir::function &f, reloco::span<const label> functions, machine_code &out) noexcept {
+          function_generator one(e, registers, before, m, f, functions, options, out, alloc);
+          return one.try_generate();
+        });
+  };
+  // Branches reach 4 KiB, which is enough for most functions. Only if not, all get longer ones.
+  auto code = compile(distance::near);
+  if (!code && code.error().code == reloco::error::out_of_range) {
+    return compile(distance::far);
+  }
+  return code;
+}
 
 } // namespace detail::rv
 
@@ -1231,19 +1378,19 @@ try_compile_riscv64(const ir::module &m, reloco::allocator_ref alloc, const risc
       return reloco::unexpected(fine.error());
     }
   }
-  const auto compile = [&](arch::riscv::distance d) noexcept {
-    return detail::try_generate_module<detail::rv::machine>(
-        m, alloc, arch::arch_id::riscv64, 16, arch::riscv::encoder(alloc, arch::riscv::width::w64, d),
-        [&](arch::riscv::encoder &e, const ir::function &f, reloco::span<const arch::riscv::label> functions,
-            machine_code &out) noexcept {
-          detail::rv::function_generator one(e, m, f, functions, options, out, alloc);
-          return one.try_generate();
-        });
-  };
-  // Branches reach 4 KiB, which is enough for most functions. Only if not, all get longer ones.
-  auto code = compile(arch::riscv::distance::near);
-  if (!code && code.error().code == reloco::error::out_of_range) {
-    return compile(arch::riscv::distance::far);
+  return detail::rv::try_compile(m, m, arch::riscv::width::w64, alloc, options);
+}
+
+MICROJIT_API reloco::expected<machine_code, ir::problem>
+try_compile_riscv32(const ir::module &m, reloco::allocator_ref alloc, const riscv_options &options) noexcept {
+  for (const ir::function &f : m.functions()) {
+    if (const auto fine = ir::verify(m, f, alloc); !fine) {
+      return reloco::unexpected(fine.error());
+    }
   }
-  return code;
+  const auto lowered = ir::try_lower_long(m, alloc);
+  if (!lowered) {
+    return reloco::unexpected(lowered.error());
+  }
+  return detail::rv::try_compile(m, lowered.value(), arch::riscv::width::w32, alloc, options);
 }
