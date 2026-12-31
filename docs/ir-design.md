@@ -9,9 +9,9 @@ SPDX-License-Identifier: BSD-2-Clause
 **Status: being implemented.** In `microjit/ir/` there are types, profiles, the integer operations on numbers
 (`eval.hpp`), the module with its builder and verifier (`module.hpp`, `builder.hpp`, `verifier.hpp`), the text format
 (`text.hpp`), the reference interpreter (`interpreter.hpp`) and an optimizer (`optimizer.hpp`). `microjit/codegen/` has
-the code generator for x86-64. Still missing in these are floating point, atomics, `switch`, `call_indirect`, `ptrtoint`
-and `inttoptr`, `stack_slot`, link slots and builder variables. The rest is a proposal. [Section 14](#14-decisions)
-lists what is decided and what is still open.
+the code generators for x86-64 and for Cortex-M. Still missing in these are floating point, atomics, `switch`,
+`call_indirect`, `ptrtoint` and `inttoptr`, `stack_slot`, link slots and builder variables. The rest is a proposal.
+[Section 14](#14-decisions) lists what is decided and what is still open.
 
 This document defines the *input* of microjit: the intermediate representation (IR) that a program hands over to get
 machine code back. It covers what the IR can say, what each operation means, how a frontend builds it, and how it is
@@ -767,14 +767,15 @@ block of the branch. A load is only done later if nothing in between may write t
 
 For targets with 32-bit registers, `ir/lower_long.hpp` first replaces each `i64` by two `i32`, with `add_carry` and
 `sub_borrow` between the halves. Division becomes a call of a function in the IR that is added to the module, so there
-is nothing to link. Everything after that only sees values that fit a register.
+is nothing to link. Everything after that only sees values that fit a register. On Cortex-M the carry between the halves
+stays in the CPU's flags, so a sum of `i64` is two instructions, and a comparison with a branch three or five.
 
 Registers are then assigned in one pass over the function. If it is free, a value gets the register of the block
 parameter it is passed to, or the one in which it arrives or a call takes it, which saves moves.
 
-Done so far: the IR with its builder, verifier, printer, parser and reference interpreter; the x86-64 generator with
-its instruction selection, and a Linux backend; the optimizer. The proposed order of the rest: Thumb-2 for Cortex-M,
-with a backend for memory without an MMU; then AArch64, RISC-V and the other 32-bit targets.
+Done so far: the IR with its builder, verifier, printer, parser and reference interpreter; the optimizer; the
+generators for x86-64 and Thumb-2 (Cortex-M) with their instruction selection; and a Linux backend. The proposed order
+of the rest: a backend for memory without an MMU; then AArch64, RISC-V and the other 32-bit targets.
 
 ## 14. Decisions
 

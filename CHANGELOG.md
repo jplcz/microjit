@@ -16,6 +16,7 @@
 - `ir/lower_long.hpp`: replaces `i64` by pairs of `i32`, for targets with 32-bit registers.
 - `codegen/x86_64.hpp`: the code generator for x86-64, with the register allocation in `codegen/allocation.hpp`, which
   avoids moves for arguments, calls and loops.
+- `codegen/thumb.hpp`: the code generator for Cortex-M from Armv7-M on, with Arm's calling convention for C++.
 - `codegen/selection.hpp`: finds the operations that the instruction using them can do as well, for any target. On
   x86-64, addresses with a shifted index, shifted sums, and comparisons, also with memory.
 - `codegen/placement.hpp`: puts generated code into executable memory, through an OS backend.

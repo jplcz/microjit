@@ -44,6 +44,13 @@ public:
   [[nodiscard]] value op(int_op o, term a, term b) noexcept {
     const value first = get(a);
     const value second = get(b);
+    const value_info one = built().values()[first.valid() ? first.index : 0U];
+    const value_info other = built().values()[second.valid() ? second.index : 0U];
+    if (ok() && one.kind == value_kind::constant && other.kind == value_kind::constant) {
+      const std::uint64_t made =
+          eval(o, type::i32, built().constants()[one.definition], built().constants()[other.definition]);
+      return constant(type::i32, made);
+    }
     return integer(o, first, second);
   }
   [[nodiscard]] value test(int_cond c, term a, term b) noexcept {

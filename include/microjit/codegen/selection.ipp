@@ -31,6 +31,7 @@ MICROJIT_API reloco::result<void> selection::try_count(const ir::function &f) no
   RELOCO_RETURN_IF_ERROR(writes_before_.try_resize(count, 0U));
   RELOCO_RETURN_IF_ERROR(uses_.try_resize(f.values().size(), 0U));
   RELOCO_RETURN_IF_ERROR(claims_.try_resize(f.values().size(), 0U));
+  RELOCO_RETURN_IF_ERROR(in_flags_.try_resize(f.values().size(), false));
   for (const ir::block_info &b : f.blocks()) {
     std::uint32_t writes = 0;
     for (std::uint32_t i = b.first; i != none; i = f.instructions()[i].next) {
@@ -73,7 +74,7 @@ MICROJIT_API void selection::claim_address(const ir::function &f, const selectio
                                            std::uint32_t i) noexcept {
   const ir::instruction in = f.instructions()[i];
   const std::uint32_t pointer = f.operands(in)[in.op == ir::opcode::load ? 2U : 3U];
-  if (!rules.indexed_access) {
+  if (!rules.indexed_access || (!rules.indexed_offset && f.operands(in)[1] != 0U)) {
     return;
   }
   for (const ir::opcode op : {ir::opcode::ptradd, ir::opcode::ptradd_s}) {
@@ -100,7 +101,9 @@ MICROJIT_API bool selection::claim_shifted(const ir::function &f, const selectio
     return false;
   }
   const ir::value_info amount = f.values()[f.operands(shifted.value())[1]];
-  if (amount.kind != ir::value_kind::constant || f.constants()[amount.definition] > rules.most_shift) {
+  // An index that is only added is an operand of a sum; as a part of an address, it is not.
+  const std::uint8_t most = absorbed_[i] ? rules.most_shift : rules.most_sum_shift;
+  if (amount.kind != ir::value_kind::constant || f.constants()[amount.definition] > most) {
     return false;
   }
   claim(f, v, i);
@@ -139,8 +142,8 @@ MICROJIT_API void selection::claim_operands(const ir::function &f, const selecti
     return f.values()[f.operands(in)[k]].kind == ir::value_kind::constant;
   };
   // The sum of narrower ones would have to be cut off.
-  if (in.sub == static_cast<std::uint8_t>(ir::int_op::add) && ir::integer_bits(in.of) >= 32U && rules.most_shift > 0U &&
-      !is_constant(0) && !is_constant(1) && !claim_shifted(f, rules, i, 1)) {
+  if (in.sub == static_cast<std::uint8_t>(ir::int_op::add) && ir::integer_bits(in.of) >= 32U &&
+      rules.most_sum_shift > 0U && !is_constant(0) && !is_constant(1) && !claim_shifted(f, rules, i, 1)) {
     static_cast<void>(claim_shifted(f, rules, i, 0));
   }
 }
@@ -156,10 +159,7 @@ MICROJIT_API void selection::decide(const ir::function &f, const selection_rules
 
   const reloco::optional<std::size_t> condition = condition_operand(in);
   if (condition && rules.compare_and_use) {
-    const std::uint32_t v = f.operands(in)[condition.value()];
-    if (made_near(f, v, i, ir::opcode::icmp)) {
-      claim(f, v, i);
-    }
+    claim_condition(f, rules, f.operands(in)[condition.value()], i);
   }
   switch (in.op) {
   case ir::opcode::load:
@@ -169,17 +169,98 @@ MICROJIT_API void selection::decide(const ir::function &f, const selection_rules
   case ir::opcode::ptradd:
   case ir::opcode::ptradd_s:
     // A narrower one would lose the bits that are shifted out.
-    if (rules.most_shift > 0U && ir::integer_bits(in.of) == rules.pointer_bits) {
+    if (rules.most_shift + rules.most_sum_shift > 0 && ir::integer_bits(in.of) == rules.pointer_bits) {
       static_cast<void>(claim_shifted(f, rules, i, 1));
     }
     return;
   case ir::opcode::integer:
+    if (absorbed_[i] && is_opposite(f, in)) {
+      claim_condition(f, rules, f.operands(in)[0], i);
+      return;
+    }
+    claim_operands(f, rules, i);
+    return;
   case ir::opcode::icmp:
     claim_operands(f, rules, i);
     return;
   default:
     return;
   }
+}
+
+/** @brief `xor.i1 x, 1` */
+MICROJIT_API bool selection::is_opposite(const ir::function &f, const ir::instruction &in) const noexcept {
+  if (in.op != ir::opcode::integer || in.of != ir::type::i1 || in.sub != static_cast<std::uint8_t>(ir::int_op::xor_)) {
+    return false;
+  }
+  const ir::value_info other = f.values()[f.operands(in)[1]];
+  return other.kind == ir::value_kind::constant && f.constants()[other.definition] == 1U;
+}
+
+/** @brief The condition @p v of @p user, if that can compare, or use the opposite. */
+MICROJIT_API void selection::claim_condition(const ir::function &f, const selection_rules &rules, std::uint32_t v,
+                                             std::uint32_t user) noexcept {
+  if (made_near(f, v, user, ir::opcode::icmp)) {
+    claim(f, v, user);
+    return;
+  }
+  const reloco::optional<ir::instruction> made = made_near(f, v, user, ir::opcode::integer);
+  if (rules.keep_in_flags && made && is_opposite(f, made.value())) {
+    claim(f, v, user);
+  }
+}
+
+/** @brief The next instruction in the block for which there is code. */
+MICROJIT_API std::uint32_t selection::next_done(const ir::function &f, std::uint32_t i) const noexcept {
+  i = f.instructions()[i].next;
+  while (i != none && (absorbed_[i] || f.instructions()[i].op == ir::opcode::source)) {
+    i = f.instructions()[i].next;
+  }
+  return i;
+}
+
+/** @brief Whether the second result of @p i does. */
+MICROJIT_API bool selection::stays_in_flags(const ir::function &f, std::uint32_t i) const noexcept {
+  const ir::instruction in = f.instructions()[i];
+  const bool carries = in.op == ir::opcode::add_carry || in.op == ir::opcode::sub_borrow;
+  if (in.of != ir::type::i32 || (!carries && in.op != ir::opcode::overflow)) {
+    return false;
+  }
+  const std::uint32_t flag = in.first_result + 1U;
+  std::uint32_t next = next_done(f, i);
+  if (uses_[flag] == 0U || next == none) {
+    return false;
+  }
+  const ir::instruction after = f.instructions()[next];
+  if (carries && after.op == in.op && after.of == in.of && uses_[flag] == 1U && f.operands(after)[2] == flag) {
+    return true;
+  }
+  std::uint32_t found = 0;       // uses of it
+  std::uint32_t opposite = none; // the one value that is its opposite
+  std::uint32_t found_opposite = 0;
+  while (next != none) {
+    const ir::instruction user = f.instructions()[next];
+    const reloco::optional<std::size_t> at = condition_operand(user);
+    if (!at) {
+      break;
+    }
+    const std::uint32_t v = f.operands(user)[at.value()];
+    const reloco::optional<ir::instruction> inner = absorbed(f, v);
+    if (v == flag) {
+      ++found;
+    } else if (inner && is_opposite(f, inner.value()) && f.operands(inner.value())[0] == flag &&
+               (opposite == none || opposite == v)) {
+      opposite = v;
+      ++found_opposite;
+    } else {
+      break;
+    }
+    if (user.op != ir::opcode::select) {
+      break; // others may change the flags
+    }
+    next = next_done(f, next);
+  }
+  return found + (opposite != none ? 1U : 0U) == uses_[flag] && (opposite == none || found_opposite == uses_[opposite]);
 }
 
 MICROJIT_API reloco::result<void> selection::try_compute(const ir::function &f, const selection_rules &rules) noexcept {
@@ -192,6 +273,12 @@ MICROJIT_API reloco::result<void> selection::try_compute(const ir::function &f, 
     for (std::size_t n = list_.size(); n-- > 0U;) {
       const std::uint32_t i = list_[n];
       decide(f, rules, i);
+    }
+    for (std::size_t n = 0; rules.keep_in_flags && n < list_.size(); ++n) {
+      const std::uint32_t i = list_[n];
+      if (stays_in_flags(f, i)) {
+        in_flags_[std::size_t{f.instructions()[i].first_result} + 1U] = true;
+      }
     }
   }
   return {};

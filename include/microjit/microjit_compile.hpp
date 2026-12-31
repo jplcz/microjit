@@ -20,6 +20,7 @@
 #include <microjit/codegen/allocation.hpp>
 #include <microjit/codegen/machine_code.hpp>
 #include <microjit/codegen/selection.hpp>
+#include <microjit/codegen/thumb.hpp>
 #include <microjit/codegen/x86_64.hpp>
 #include <microjit/detail/compat.hpp>
 #include <microjit/ir/builder.hpp>

@@ -323,7 +323,9 @@ MICROJIT_API reloco::result<void> allocation::try_assign(const ir::function &f, 
         chosen.visit_read(f, in, on_value);
       }
       for (std::uint32_t k = 0; k < in.result_count; ++k) {
-        RELOCO_RETURN_IF_ERROR(try_place(in.first_result + k, regs, wanted));
+        if (!chosen.in_flags(in.first_result + k)) {
+          RELOCO_RETURN_IF_ERROR(try_place(in.first_result + k, regs, wanted));
+        }
       }
     }
   }

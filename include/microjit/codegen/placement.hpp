@@ -57,6 +57,7 @@ public:
     }
     placed_code placed(ctx, code.entries.get_allocator());
     RELOCO_RETURN_IF_ERROR(placed.entries_.try_append(reloco::span<const std::uint32_t>(code.entries)));
+    placed.is_thumb_ = code.cpu == arch::arch_id::thumb;
     placed.range_ = RELOCO_TRY(traits::try_allocate_code(placed.ctx(), code.bytes.size()));
     RELOCO_UNSAFE("the range is new, and nothing runs in it") {
       const std::uintptr_t view = RELOCO_TRY(traits::try_open_code(placed.ctx(), placed.range_));
@@ -72,7 +73,8 @@ public:
   }
 
   placed_code(placed_code &&other) noexcept
-      : ctx_(other.ctx_), range_(std::exchange(other.range_, os::code_range{})), entries_(std::move(other.entries_)) {}
+      : ctx_(other.ctx_), range_(std::exchange(other.range_, os::code_range{})), entries_(std::move(other.entries_)),
+        is_thumb_(other.is_thumb_) {}
   placed_code(const placed_code &) = delete;
   placed_code &operator=(const placed_code &) = delete;
   placed_code &operator=(placed_code &&) = delete;
@@ -82,8 +84,10 @@ public:
     }
   }
 
-  /** @brief Where the function @p s starts. It must not be an external. */
-  [[nodiscard]] std::uintptr_t address(ir::symbol s) const noexcept { return range_.base + entries_[s.index]; }
+  /** @brief The address to call the function @p s at, which must not be an external. For Thumb, its lowest bit is 1. */
+  [[nodiscard]] std::uintptr_t address(ir::symbol s) const noexcept {
+    return range_.base + entries_[s.index] + (is_thumb_ ? 1U : 0U);
+  }
   [[nodiscard]] os::code_range range() const noexcept { return range_; }
 
 private:
@@ -96,6 +100,7 @@ private:
   reloco::value_ref<const context> ctx_;
   os::code_range range_{};
   reloco::vector<std::uint32_t> entries_;
+  bool is_thumb_ = false;
 };
 
 } // namespace microjit::codegen

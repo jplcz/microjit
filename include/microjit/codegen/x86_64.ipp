@@ -32,6 +32,8 @@ inline constexpr std::uint32_t none = ir::handle<void>::none;
   rules.free_zext = true;
   rules.indexed_access = true;
   rules.most_shift = 3;
+  rules.most_sum_shift = 3;
+  rules.indexed_offset = true;
   rules.compare_and_use = true;
   rules.compare_memory = true;
   return rules;

@@ -22,6 +22,7 @@ foreach(variant header_only shared)
         test_arch.cpp
         test_codegen_allocation.cpp
         test_codegen_selection.cpp
+        test_codegen_thumb.cpp
         test_codegen_x86_64.cpp
         test_ir_builder.cpp
         test_ir_eval.cpp
