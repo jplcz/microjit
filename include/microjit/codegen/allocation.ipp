@@ -27,6 +27,24 @@ MICROJIT_API void allocation::use(std::uint32_t v, std::uint32_t at, std::uint32
   l.last_block = block;
 }
 
+/** @brief The block @p to is a target of @p in, and its arguments start at the operand @p at: no moves if they match.
+ */
+MICROJIT_API void allocation::pair(const ir::function &f, const ir::instruction &in, std::uint32_t to,
+                                   std::uint32_t at) noexcept {
+  const ir::block_info info = f.blocks()[to];
+  if (info.kind == ir::block_kind::slow) {
+    return; // its arguments go through memory
+  }
+  for (std::uint32_t k = 0; k < info.shape.parameter_count; ++k) {
+    const std::uint32_t v = f.operands(in)[std::size_t{at} + k];
+    const std::uint32_t parameter = info.first_parameter + k;
+    values_[v].partner = parameter;
+    if (values_[parameter].partner == none && f.values()[v].kind != ir::value_kind::constant) {
+      values_[parameter].partner = v;
+    }
+  }
+}
+
 MICROJIT_API void allocation::define(std::uint32_t v, std::uint32_t at) noexcept {
   values_[v].start = at;
   values_[v].end = at;
@@ -42,6 +60,10 @@ MICROJIT_API reloco::result<void> allocation::try_measure(const ir::function &f,
   RELOCO_RETURN_IF_ERROR(place.try_resize(f.blocks().size(), 0U));
   for (std::uint32_t i = 0; i < order_.size(); ++i) {
     place[order_[i]] = i;
+  }
+  const ir::block_info entry = f.blocks()[0];
+  for (std::uint32_t k = 0; k < entry.shape.parameter_count && k < regs.arguments.size(); ++k) {
+    values_[std::size_t{entry.first_parameter} + k].argument = regs.arguments[k];
   }
   std::uint32_t number = 0;
   for (std::uint32_t i = 0; i < order_.size(); ++i) {
@@ -62,13 +84,19 @@ MICROJIT_API reloco::result<void> allocation::try_measure(const ir::function &f,
       if (in.op == ir::opcode::call) {
         RELOCO_RETURN_IF_ERROR(calls_.try_push_back(2U * number));
         changed_[b] |= regs.lost;
+        for (std::size_t k = 0; k < regs.arguments.size() && k + 1U < in.operand_count; ++k) {
+          values_[f.operands(in)[k + 1U]].argument = regs.arguments[k];
+        }
       }
       chosen.visit_read(f, in, [&](ir::value v) { use(v.index, 2U * number, i); });
-      ir::visit_operands(
-          f, in, [](ir::value) {},
-          [&](ir::block to, std::uint32_t) {
-            if (place[to.index] <= i) {
-              set_farthest(place[to.index], 2U * number + 1U);
+      const reloco::span<const std::uint32_t> words = f.operands(in);
+      ir::visit_operand_places(
+          words, in, [](std::size_t) {},
+          [&](std::size_t at_target) {
+            const std::uint32_t to = words[at_target];
+            pair(f, in, to, static_cast<std::uint32_t>(at_target) + 2U);
+            if (place[to] <= i) {
+              set_farthest(place[to], 2U * number + 1U);
             }
           });
       for (std::uint32_t k = 0; k < in.result_count; ++k) {
@@ -205,7 +233,23 @@ MICROJIT_API reloco::result<void> allocation::try_give_slot(std::uint32_t v) noe
   return {};
 }
 
-/** @brief Gives @p v, which starts now, a home: the register @p wanted if that can be. */
+/** @brief The register of @p free that saves a move, `none` if there is none: @p wanted is the last choice. */
+MICROJIT_API std::uint32_t allocation::wished(const lifetime &l, std::uint32_t free,
+                                              std::uint32_t wanted) const noexcept {
+  const auto fits = [&](std::uint32_t r) { return r < 32U && ((free >> r) & 1U) != 0U; };
+  // The partner, or if that has no home yet, another argument for the same parameter.
+  std::uint32_t v = l.partner;
+  for (unsigned steps = 0; steps < 2U && v != none; ++steps) {
+    const lifetime &other = values_[v];
+    if (other.home.where == location::kind::reg && fits(other.home.index)) {
+      return other.home.index;
+    }
+    v = other.partner;
+  }
+  return fits(l.argument) ? l.argument : fits(wanted) ? wanted : none;
+}
+
+/** @brief Gives @p v, which starts now, a home: a register that saves a move if that can be. */
 MICROJIT_API reloco::result<void> allocation::try_place(std::uint32_t v, register_file regs,
                                                         std::uint32_t wanted) noexcept {
   const lifetime l = values_[v];
@@ -225,7 +269,8 @@ MICROJIT_API reloco::result<void> allocation::try_place(std::uint32_t v, registe
     const std::uint32_t cheap = (free & regs.lost) != 0U ? free & regs.lost
                                 : (free & used_) != 0U   ? free & used_
                                                          : free;
-    chosen = wanted != none && ((free >> wanted) & 1U) != 0U ? wanted : reloco::trailing_zeros(cheap);
+    const std::uint32_t best = wished(l, free, wanted);
+    chosen = best != none ? best : reloco::trailing_zeros(cheap);
   } else if (victim == none || active_[victim].end <= l.end) {
     return try_give_slot(v);
   } else {
@@ -250,8 +295,15 @@ MICROJIT_API reloco::result<void> allocation::try_assign(const ir::function &f, 
       rare_ = true;
       free_.clear();
     }
-    for (std::uint32_t k = 0; k < info.shape.parameter_count; ++k) {
-      RELOCO_RETURN_IF_ERROR(try_place(info.first_parameter + k, regs, none));
+    // First those that could stay where they arrive, before another one takes that.
+    for (const bool stays : {true, false}) {
+      for (std::uint32_t k = 0; k < info.shape.parameter_count; ++k) {
+        const std::uint32_t r = values_[std::size_t{info.first_parameter} + k].argument;
+        const bool can = r != none && (((regs.lost | regs.kept) >> r) & 1U) != 0U;
+        if (can == stays) {
+          RELOCO_RETURN_IF_ERROR(try_place(info.first_parameter + k, regs, none));
+        }
+      }
     }
     ++number;
     for (std::uint32_t at = info.first; at != none; at = f.instructions()[at].next, ++number) {

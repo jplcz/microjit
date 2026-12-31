@@ -765,6 +765,9 @@ loads and stores, sums with a shifted operand, comparing for whatever has a cond
 frontend should write addresses as `shl` by a constant and `ptradd` in the block of the access, and comparisons in the
 block of the branch. A load is only done later if nothing in between may write to memory.
 
+Registers are then assigned in one pass over the function. If it is free, a value gets the register of the block
+parameter it is passed to, or the one in which it arrives or a call takes it, which saves moves.
+
 Done so far: the IR with its builder, verifier, printer, parser and reference interpreter; the x86-64 generator with
 its instruction selection, and a Linux backend; the optimizer. The proposed order of the rest: Thumb-2 for Cortex-M,
 with a backend for memory without an MMU; then AArch64, RISC-V and the other 32-bit targets.

@@ -38,6 +38,8 @@ namespace microjit::codegen {
 struct register_file {
   std::uint32_t lost = 0; ///< Those that a call may change.
   std::uint32_t kept = 0; ///< Those that a function has to restore before it returns.
+  /// Those that arguments are passed in, in order. Some may not be for values to live in.
+  reloco::span<const std::uint8_t> arguments{};
 };
 
 /** @brief The home of a value. */
@@ -77,6 +79,8 @@ private:
     std::uint32_t end = 0;
     std::uint32_t last_block = 0; ///< Of the last use, as a place in `order_`.
     location home{};
+    std::uint32_t partner = none;  ///< The block parameter it is passed to, or an argument for this parameter.
+    std::uint32_t argument = none; ///< The register in which it arrives, or in which a call takes it.
   };
   struct active {
     std::uint32_t value = none;
@@ -96,6 +100,9 @@ private:
                                                              register_file regs) noexcept;
   [[nodiscard]] MICROJIT_API reloco::result<void> try_place(std::uint32_t v, register_file regs,
                                                             std::uint32_t wanted) noexcept;
+  [[nodiscard]] MICROJIT_API std::uint32_t wished(const lifetime &l, std::uint32_t free,
+                                                  std::uint32_t wanted) const noexcept;
+  MICROJIT_API void pair(const ir::function &f, const ir::instruction &in, std::uint32_t to, std::uint32_t at) noexcept;
   [[nodiscard]] MICROJIT_API reloco::result<void> try_give_slot(std::uint32_t v) noexcept;
   [[nodiscard]] MICROJIT_API reloco::result<void> try_release_slots(std::uint32_t number) noexcept;
   [[nodiscard]] MICROJIT_API bool crosses_call(const lifetime &l) const noexcept;

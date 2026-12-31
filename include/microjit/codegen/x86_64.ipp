@@ -23,12 +23,8 @@ using ir::type;
 
 inline constexpr std::uint32_t none = ir::handle<void>::none;
 
+[[nodiscard]] constexpr std::uint8_t number(reg r) noexcept { return static_cast<std::uint8_t>(r); }
 [[nodiscard]] constexpr std::uint32_t bit(reg r) noexcept { return 1U << static_cast<unsigned>(r); }
-
-// rax, rcx and rdx are never the home of a value: every instruction may use them.
-inline constexpr register_file homes{
-    bit(reg::rsi) | bit(reg::rdi) | bit(reg::r8) | bit(reg::r9) | bit(reg::r10) | bit(reg::r11),
-    bit(reg::rbx) | bit(reg::rbp) | bit(reg::r12) | bit(reg::r13) | bit(reg::r14) | bit(reg::r15)};
 
 /** @brief What `[base + index * 8 + offset]`, `lea`, and `cmp` can do. */
 [[nodiscard]] constexpr selection_rules what_instructions_do() noexcept {
@@ -42,6 +38,12 @@ inline constexpr register_file homes{
 }
 
 inline constexpr reloco::array<reg, 6> argument_registers{{reg::rdi, reg::rsi, reg::rdx, reg::rcx, reg::r8, reg::r9}};
+inline constexpr reloco::array<std::uint8_t, 6> argument_numbers{
+    {number(reg::rdi), number(reg::rsi), number(reg::rdx), number(reg::rcx), number(reg::r8), number(reg::r9)}};
+// rax, rcx and rdx are never the home of a value: every instruction may use them.
+inline constexpr register_file homes{
+    bit(reg::rsi) | bit(reg::rdi) | bit(reg::r8) | bit(reg::r9) | bit(reg::r10) | bit(reg::r11),
+    bit(reg::rbx) | bit(reg::rbp) | bit(reg::r12) | bit(reg::r13) | bit(reg::r14) | bit(reg::r15), argument_numbers};
 inline constexpr reloco::array<reg, 8> result_registers{
     {reg::rax, reg::rdx, reg::rcx, reg::rsi, reg::rdi, reg::r8, reg::r9, reg::r10}};
 
